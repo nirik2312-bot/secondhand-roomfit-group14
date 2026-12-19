@@ -307,7 +307,8 @@ def test_process3_retries_then_succeeds_and_caches_second_click(isolated_env):
     assert second["provider_used"] == "cache"
     assert second["staged_image_url"] == first["staged_image_url"]
     assert mock_cf_2.call_count == 0
-    assert second["quota"]["gemini_used"] == 1
+    assert second["quota"]["images_used"] == 1
+    assert second["quota"]["neurons_used"] == 89
     assert second["quota"]["cache_hits_saved"] == 1
 
 
@@ -350,7 +351,7 @@ def test_process3_fallback_after_3_gemini_failures_and_pillow_blank_gate(isolate
             sleep_fn=lambda _: None,
         )
     assert bad["ok"] is False
-    assert "BLANK_OR_SOLID_IMAGE" in bad["error"] or "FILE_TOO_SMALL" in bad["error"]
+    assert "BLANK_OR_SOLID_IMAGE" in bad["error_code"] or "FILE_TOO_SMALL" in bad["error_code"]
 
     # Second test: Primary (4b) fails 3 times -> Fallback (9b) returns valid image -> succeeds!
     valid_fb = _make_sample_image((10, 90, 100), (200, 150, 90), size=(512, 512))
@@ -375,16 +376,17 @@ def test_process3_fallback_after_3_gemini_failures_and_pillow_blank_gate(isolate
     assert ok_res["provider_used"] == "cloudflare_flux2_fallback"
 
 
-def test_quota_alert_triggers_at_100_remaining_once_per_month(isolated_env, monkeypatch):
-    # Set limit=105, alert threshold=100 -> 5th Gemini image brings remaining to 100 -> ALERT!
-    monkeypatch.setenv("MONTHLY_IMAGE_LIMIT", "105")
-    monkeypatch.setenv("IMAGE_ALERT_THRESHOLD_REMAINING", "100")
+def test_quota_alert_triggers_at_5_remaining_once_per_utc_day(isolated_env, monkeypatch):
+    # 10 primary images of 89 Neurons = 890 Neurons budget; threshold=5 -> 5th image leaves 5 -> ALERT!
+    monkeypatch.setenv("DAILY_NEURONS_LIMIT", "890")
+    monkeypatch.setenv("NEURONS_PER_PRIMARY_IMAGE", "89")
+    monkeypatch.setenv("DAILY_IMAGE_ALERT_THRESHOLD_REMAINING", "5")
 
     sid = _seed_search(isolated_env["uploads"], isolated_env["db"])
     prod_img = isolated_env["uploads"] / "prod_q.png"
     prod_img.write_bytes(_make_sample_image())
 
-    # Seed 4 previous successful staging images this month (remaining = 101 -> no alert yet)
+    # Seed 4 previous successful staging images today (remaining = 6 -> no alert yet)
     for i in range(4):
         db.log_audit(
             run_id=f"SEED-{i}",
@@ -398,10 +400,10 @@ def test_quota_alert_triggers_at_100_remaining_once_per_month(isolated_env, monk
         )
 
     before = process3_stager.get_quota_status(db_path=isolated_env["db"])
-    assert before["remaining"] == 101
+    assert before["remaining"] == 6
     assert before["alert_active"] is False
 
-    # Create 2 items and stage them: 5th image hits remaining=100 (fires alert ONCE), 6th hits 99 (no duplicate!)
+    # Create 2 items and stage them: 5th image hits remaining=5 (fires alert ONCE), 6th hits 4 (no duplicate!)
     item_ids = []
     for k in (1, 2):
         with db.get_conn(isolated_env["db"]) as conn:
@@ -431,11 +433,11 @@ def test_quota_alert_triggers_at_100_remaining_once_per_month(isolated_env, monk
             item_ids[1], db_path=isolated_env["db"], staged_dir=isolated_env["staged"]
         )
 
-    assert r5["quota"]["remaining"] == 100
+    assert r5["quota"]["remaining"] == 5
     assert r5["quota"]["alert_active"] is True
-    assert "נותרו 100 הדמיות" in r5["quota"]["alert_message"]
-    assert r6["quota"]["remaining"] == 99
-    assert mock_mail.call_count == 1  # Fired exactly ONCE per month!
+    assert "נותרו כ-5 הדמיות" in r5["quota"]["alert_message"]
+    assert r6["quota"]["remaining"] == 4
+    assert mock_mail.call_count == 1  # Fired exactly ONCE per UTC day!
 
 
 def test_full_api_end_to_end_flow(isolated_env):
