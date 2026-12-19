@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: secondhand-roomfit-group14
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: GEMINI_TEXT_MODEL
+        value: gemini-3.1-flash-lite
+      - key: GEMINI_IMAGE_MODEL
+        value: gemini-3.1-flash-image
+      - key: MONTHLY_IMAGE_LIMIT
+        value: "290"
+      - key: IMAGE_ALERT_THRESHOLD_REMAINING
+        value: "100"

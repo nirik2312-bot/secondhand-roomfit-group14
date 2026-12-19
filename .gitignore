@@ -1,0 +1,11 @@
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+data/furniture_hub.db*
+data/uploads/*
+data/staged/*
+!data/uploads/.gitkeep
+!data/staged/.gitkeep
+.DS_Store
+Thumbs.db
