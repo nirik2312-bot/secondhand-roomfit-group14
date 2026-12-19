@@ -28,6 +28,10 @@ def current_year_month() -> str:
     return datetime.now(_ISRAEL_TZ).strftime("%Y-%m")
 
 
+def current_utc_day() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
 def sha256_text(value: str) -> str:
     return hashlib.sha256(value.strip().lower().encode("utf-8")).hexdigest()
 
@@ -99,6 +103,8 @@ def init_db(db_path: Path | None = None) -> None:
                 image_url TEXT NOT NULL,
                 description TEXT DEFAULT '',
                 short_summary_he TEXT DEFAULT '',
+                dimensions_text TEXT NOT NULL DEFAULT '',
+                pickup_details TEXT NOT NULL DEFAULT '',
                 item_condition TEXT NOT NULL DEFAULT 'לא צוין',
                 size_class TEXT NOT NULL DEFAULT 'בינוני',
                 floor_no_elevator INTEGER NOT NULL DEFAULT 0,
@@ -161,7 +167,7 @@ def init_db(db_path: Path | None = None) -> None:
         )
         # Safe additive schema migration for existing SQLite/Supabase DBs
         existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(catalog_items)").fetchall()}
-        for col_name in ("color_match", "shape_match", "material_style_match"):
+        for col_name in ("color_match", "shape_match", "material_style_match", "dimensions_text", "pickup_details"):
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE catalog_items ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
         search_cols = {r["name"] for r in conn.execute("PRAGMA table_info(search_requests)").fetchall()}
@@ -254,59 +260,68 @@ def add_quarantine(
         return int(cur.lastrowid)
 
 
+def get_daily_image_usage(
+    utc_day: Optional[str] = None,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """
+    Deterministically counts non-cached Process 3 room-staging calls & cache hits
+    for the current UTC day (matching Cloudflare Workers AI 00:00 UTC daily reset).
+    """
+    day_key = utc_day or current_utc_day()
+    with get_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT provider_used, cache_hit, created_at
+            FROM pipeline_audit_log
+            WHERE process_name = 'Process3_RoomStaging'
+              AND status = 'SUCCESS'
+            """
+        ).fetchall()
+        alert_row = conn.execute(
+            "SELECT * FROM quota_alerts WHERE year_month = ?",
+            (day_key,),
+        ).fetchone()
+
+    primary_used = 0
+    fallback_used = 0
+    cache_hits_saved = 0
+    for r in rows:
+        raw_ts = (r["created_at"] or "").strip()
+        try:
+            dt = datetime.fromisoformat(raw_ts)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=_ISRAEL_TZ)
+            row_utc_day = dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+        except Exception:
+            row_utc_day = raw_ts[:10]
+        if row_utc_day != day_key:
+            continue
+        if int(r["cache_hit"] or 0) == 1:
+            cache_hits_saved += 1
+        elif "fallback" in (r["provider_used"] or "").lower():
+            fallback_used += 1
+        else:
+            primary_used += 1
+
+    total_used = primary_used + fallback_used
+    return {
+        "utc_day": day_key,
+        "year_month": day_key,
+        "primary_used": primary_used,
+        "fallback_used": fallback_used,
+        "images_used": total_used,
+        "cache_hits_saved": cache_hits_saved,
+        "already_alerted": bool(alert_row),
+    }
+
+
 def get_monthly_image_usage(
     year_month: Optional[str] = None,
     db_path: Path | None = None,
-) -> dict[str, int]:
-    """Deterministically counts non-cached room-staging calls & cache hits for YYYY-MM."""
-    ym = year_month or current_year_month()
-    like_prefix = f"{ym}%"
-    with get_conn(db_path) as conn:
-        used_row = conn.execute(
-            """
-            SELECT COUNT(*) AS cnt FROM pipeline_audit_log
-            WHERE process_name = 'Process3_RoomStaging'
-              AND status = 'SUCCESS'
-              AND cache_hit = 0
-              AND created_at LIKE ?
-            """,
-            (like_prefix,),
-        ).fetchone()
-        fallback_row = conn.execute(
-            """
-            SELECT COUNT(*) AS cnt FROM pipeline_audit_log
-            WHERE process_name = 'Process3_RoomStaging'
-              AND status = 'SUCCESS'
-              AND cache_hit = 0
-              AND provider_used LIKE '%fallback%'
-              AND created_at LIKE ?
-            """,
-            (like_prefix,),
-        ).fetchone()
-        cache_row = conn.execute(
-            """
-            SELECT COUNT(*) AS cnt FROM pipeline_audit_log
-            WHERE process_name = 'Process3_RoomStaging'
-              AND status = 'SUCCESS'
-              AND cache_hit = 1
-              AND created_at LIKE ?
-            """,
-            (like_prefix,),
-        ).fetchone()
-        alert_row = conn.execute(
-            "SELECT * FROM quota_alerts WHERE year_month = ?",
-            (ym,),
-        ).fetchone()
-
-    total_used = int(used_row["cnt"]) if used_row else 0
-    return {
-        "year_month": ym,
-        "images_used": total_used,
-        "gemini_used": total_used,
-        "fallback_used": int(fallback_row["cnt"]) if fallback_row else 0,
-        "cache_hits_saved": int(cache_row["cnt"]) if cache_row else 0,
-        "already_alerted": bool(alert_row),
-    }
+) -> dict[str, Any]:
+    """Backward-compatible wrapper returning current UTC day usage."""
+    return get_daily_image_usage(utc_day=year_month, db_path=db_path)
 
 
 def record_quota_alert(

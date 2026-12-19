@@ -8,15 +8,14 @@ from pathlib import Path
 from typing import Any, Optional
 
 import requests
-from PIL import Image, ImageStat
+from PIL import Image, ImageOps, ImageStat
 
 from app.cloud_persistence import backup_db_to_cloud, persist_media_file
 from app.config import PROMPTS_DIR, STAGED_DIR, UPLOADS_DIR, get_settings
 from app.db import (
     add_quarantine,
-    current_year_month,
     get_conn,
-    get_monthly_image_usage,
+    get_daily_image_usage,
     log_audit,
     record_quota_alert,
 )
@@ -74,7 +73,7 @@ def _read_image_source(image_ref: str) -> bytes:
 
 def _to_jpeg_bytes(raw_bytes: bytes, max_dim: int = 1024) -> bytes:
     with Image.open(io.BytesIO(raw_bytes)) as img:
-        rgb = img.convert("RGB")
+        rgb = ImageOps.exif_transpose(img).convert("RGB")
         rgb.thumbnail((max_dim, max_dim))
         out = io.BytesIO()
         rgb.save(out, format="JPEG", quality=88)
@@ -103,10 +102,23 @@ def _call_cloudflare_flux_once(
         ("input_image_0", ("room.jpg", room_ref, "image/jpeg")),
         ("input_image_1", ("furniture.jpg", item_ref, "image/jpeg")),
     ]
+    # Match output orientation to the user's room photo (portrait phone vs landscape vs square)
+    # All 3 presets stay <= 3 tiles of 512x512 (~89 Neurons on flux-2-klein-4b)
+    out_w, out_h = 1024, 768
+    try:
+        with Image.open(io.BytesIO(room_jpeg)) as rimg:
+            rw, rh = rimg.size
+            if rh > rw * 1.12:
+                out_w, out_h = 768, 1024
+            elif abs(rw - rh) <= max(rw, rh) * 0.12:
+                out_w, out_h = 768, 768
+    except Exception:
+        out_w, out_h = 1024, 768
+
     data: dict[str, str] = {
         "prompt": prompt,
-        "width": "1024",
-        "height": "768",
+        "width": str(out_w),
+        "height": str(out_h),
     }
     if "klein" not in model.lower():
         data["steps"] = "20"
@@ -179,30 +191,52 @@ def _call_gemini_image_once(
 
 
 def get_quota_status(db_path: Path | None = None) -> dict[str, Any]:
-    """Deterministic monthly quota snapshot + 100-remaining alert state."""
+    """
+    Deterministic daily Cloudflare Workers AI Neurons quota snapshot (10,000 Neurons/day,
+    resetting at 00:00 UTC) + low-quota alert when <= 5 estimated stagings remain.
+    """
     settings = get_settings()
-    limit = settings["MONTHLY_IMAGE_LIMIT"]
-    threshold = settings["IMAGE_ALERT_THRESHOLD_REMAINING"]
-    usage = get_monthly_image_usage(db_path=db_path)
-    used = usage["gemini_used"]
-    remaining = max(0, limit - used)
+    daily_neurons_limit = max(1, int(settings["DAILY_NEURONS_LIMIT"]))
+    primary_cost = max(1, int(settings["NEURONS_PER_PRIMARY_IMAGE"]))
+    fallback_cost = max(1, int(settings["NEURONS_PER_FALLBACK_IMAGE"]))
+    threshold = max(0, int(settings["DAILY_IMAGE_ALERT_THRESHOLD_REMAINING"]))
+
+    usage = get_daily_image_usage(db_path=db_path)
+    primary_used = int(usage["primary_used"])
+    fallback_used = int(usage["fallback_used"])
+    images_used = int(usage["images_used"])
+
+    neurons_used = primary_used * primary_cost + fallback_used * fallback_cost
+    neurons_remaining = max(0, daily_neurons_limit - neurons_used)
+    daily_limit = max(1, daily_neurons_limit // primary_cost)
+    remaining = neurons_remaining // primary_cost
     alert_active = remaining <= threshold
+
+    if not alert_active:
+        alert_msg = ""
+    elif remaining == 0:
+        alert_msg = "מכסת ההדמיות היומית הסתיימה להיום – מתחדשת אוטומטית ב-02:00 בלילה. הדמיות שכבר נוצרו ממשיכות להיטען כרגיל."
+    else:
+        alert_msg = (
+            f"שימו לב: נותרו כ-{remaining} הדמיות חדשות להיום (מתחדש אוטומטית ב-02:00 בלילה). "
+            "הדמיות שכבר נוצרו ממשיכות להיטען כרגיל."
+        )
+
     return {
-        "year_month": usage["year_month"],
-        "monthly_limit": limit,
+        "utc_day": usage["utc_day"],
+        "daily_neurons_limit": daily_neurons_limit,
+        "neurons_used": neurons_used,
+        "neurons_remaining": neurons_remaining,
+        "daily_limit": daily_limit,
         "alert_threshold_remaining": threshold,
-        "gemini_used": used,
+        "images_used": images_used,
+        "primary_used": primary_used,
+        "fallback_used": fallback_used,
         "remaining": remaining,
-        "fallback_used": usage["fallback_used"],
         "cache_hits_saved": usage["cache_hits_saved"],
         "alert_active": alert_active,
         "already_alerted_email": usage["already_alerted"],
-        "alert_message": (
-            f"התראת מכסת תמונות: נותרו {remaining} הדמיות בלבד מתוך {limit} לחודש {usage['year_month']} "
-            f"(מתחת לסף ההתראה של {threshold} תמונות)."
-            if alert_active
-            else ""
-        ),
+        "alert_message": alert_msg,
     }
 
 
@@ -210,16 +244,17 @@ def _check_and_fire_quota_alert(db_path: Path | None = None) -> dict[str, Any]:
     status = get_quota_status(db_path=db_path)
     if status["alert_active"] and not status["already_alerted_email"]:
         mail_res = notify_quota_warning(
-            used=status["gemini_used"],
+            used=status["images_used"],
             remaining=status["remaining"],
-            limit=status["monthly_limit"],
-            year_month=status["year_month"],
+            limit=status["daily_limit"],
+            year_month=status["utc_day"],
+            neurons_remaining=status["neurons_remaining"],
         )
         inserted = record_quota_alert(
-            year_month=status["year_month"],
-            used_count=status["gemini_used"],
+            year_month=status["utc_day"],
+            used_count=status["images_used"],
             remaining_count=status["remaining"],
-            limit_count=status["monthly_limit"],
+            limit_count=status["daily_limit"],
             email_sent=mail_res["sent"],
             db_path=db_path,
         )
@@ -227,11 +262,12 @@ def _check_and_fire_quota_alert(db_path: Path | None = None) -> dict[str, Any]:
             log_audit(
                 run_id=f"QUOTA-{uuid.uuid4().hex[:6]}",
                 process_name="QuotaGuard",
-                trigger_source="threshold_100_remaining",
+                trigger_source=f"daily_threshold_{status['alert_threshold_remaining']}_remaining",
                 status="QUOTA_WARNING",
                 provider_used="cloudflare_flux2",
                 details=(
-                    f"used={status['gemini_used']}/{status['monthly_limit']}, "
+                    f"utc_day={status['utc_day']}, used={status['images_used']}/{status['daily_limit']}, "
+                    f"neurons={status['neurons_used']}/{status['daily_neurons_limit']}, "
                     f"remaining={status['remaining']}, email={mail_res['reason']}"
                 ),
                 db_path=db_path,
@@ -348,17 +384,16 @@ def run_process3_stage_item(
     )
 
     settings = get_settings()
-    quota_before = get_quota_status(db_path=db_path)
 
     generated_bytes: Optional[bytes] = None
     provider_used = ""
     retries_used = 0
     errors: list[str] = []
 
-    # STEP 2: PRIMARY PROVIDER (Cloudflare Workers AI FLUX.2 Klein 4B - 100% Free, No Card, No Quests)
+    # STEP 2: PRIMARY PROVIDER (Cloudflare Workers AI FLUX.2 Klein 4B - 100% Free, 10,000 Neurons/day)
     # 3 attempts with Exponential Backoff (2s -> 5s) on transient errors
     cf_ready = bool(settings["CLOUDFLARE_ACCOUNT_ID"] and settings["CLOUDFLARE_API_TOKEN"])
-    if cf_ready and quota_before["remaining"] > 0:
+    if cf_ready:
         for attempt in range(3):
             img_bytes, status_code, err = _call_cloudflare_flux_once(
                 account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
@@ -378,13 +413,11 @@ def run_process3_stage_item(
                 sleep_fn(BACKOFF_SECONDS[attempt])
             else:
                 break
-    elif not cf_ready:
-        errors.append("NO_CLOUDFLARE_CREDENTIALS")
     else:
-        errors.append("MONTHLY_QUOTA_REACHED")
+        errors.append("NO_CLOUDFLARE_CREDENTIALS")
 
     # STEP 3: FALLBACK PROVIDER (Cloudflare FLUX.2 Klein 9B, or optional Gemini Image if explicitly enabled)
-    if generated_bytes is None and cf_ready and quota_before["remaining"] > 0:
+    if generated_bytes is None and cf_ready:
         fb_model = settings["CLOUDFLARE_FALLBACK_MODEL"]
         if fb_model and fb_model != settings["CLOUDFLARE_IMAGE_MODEL"]:
             fb_bytes, _, fb_err = _call_cloudflare_flux_once(
@@ -438,15 +471,15 @@ def run_process3_stage_item(
             details=" | ".join(errors)[:500],
             db_path=db_path,
         )
-        user_error = "הפקת ההדמיה נכשלה לאחר ניסיונות חוזרים וגיבוי. פרטי השגיאה נרשמו בלוג ובחריגים."
+        user_error = "לא הצלחנו ליצור את ההדמיה כרגע – נסו שוב בעוד רגע."
         joined_errs = " | ".join(errors)
         if "NO_CLOUDFLARE_CREDENTIALS" in joined_errs:
             user_error = (
                 "טרם הוגדרו פרטי Cloudflare Workers AI החינמיים (CLOUDFLARE_ACCOUNT_ID ו-CLOUDFLARE_API_TOKEN) "
                 "במשתני הסביבה."
             )
-        elif "MONTHLY_QUOTA_REACHED" in joined_errs:
-            user_error = "מכסת ההדמיות החודשית שהוגדרה הגיעה לסיומה (ניתן לעדכן ב-MONTHLY_IMAGE_LIMIT)."
+        elif any(tok in joined_errs.lower() for tok in ("4006", "3036", "neuron", "daily limit", "quota")):
+            user_error = "מכסת ההדמיות היומית הסתיימה להיום – היא מתחדשת אוטומטית ב-02:00 בלילה."
         return {
             "ok": False,
             "error": user_error,
@@ -482,7 +515,8 @@ def run_process3_stage_item(
         )
         return {
             "ok": False,
-            "error": f"התמונה שהתקבלה מהמודל נפסלה בשער האימות ({valid_reason}) ולא נשמרה.",
+            "error": "ההדמיה לא יצאה מספיק ברורה – נסו שוב.",
+            "error_code": valid_reason,
             "quota": get_quota_status(db_path=db_path),
         }
 

@@ -27,26 +27,26 @@ AGORA_SEARCH_TERMS = {
 
 FURNITURE_KEYWORDS = {
     "ספה": ("ספה", "ספות", "ספת", "סלון", "רביצה"),
-    "כורסה": ("כורס", "הדום"),
-    "שולחן סלון": ("שולחן סלון", "שולחן קפה", "שולחן צד", "שולחן"),
+    "כורסה": ("כורסה", "כורסא", "כורסאות", "כורסת", "הדום"),
+    "שולחן סלון": ("שולחן סלון", "שולחן קפה", "שולחן צד", "שולחנות צד", "שולחן", "שולחנות"),
     "שולחן כתיבה": ("שולחן כתיבה", "שולחן מחשב", "שולחן עבודה", "שולחן משרדי", "שולחן"),
     "שולחן אוכל": ("שולחן אוכל", "פינת אוכל", "שולחן מטבח"),
     "כיסא מחשב": ("כיסא מחשב", "כסא מחשב", "כיסא משרדי", "כסא משרדי", "כיסא גיימינג", "כסא גיימינג"),
-    "כיסאות": ("כיסא", "כסא", "כיסאות", "כסאות", "שרפרף"),
-    "מיטה": ("מיטה", "מיטת", "מזרן", "מזרון"),
-    "ארון": ("ארון", "ארונית", "מלתחה"),
-    "שידה / קומודה": ("שידה", "קומודה", "שידת", "מגירות"),
+    "כיסאות": ("כיסא", "כסא", "כיסאות", "כסאות", "שרפרף", "שרפרפים"),
+    "מיטה": ("מיטה", "מיטת", "מיטות", "מזרן", "מזרון"),
+    "ארון": ("ארון", "ארונית", "ארונות", "מלתחה"),
+    "שידה / קומודה": ("שידה", "שידות", "קומודה", "שידת", "מגירות"),
     "ספרייה / מדפים": ("ספרייה", "ספריה", "מדף", "מדפים", "כוננית", "כונניות"),
     "מזנון": ("מזנון", "שידת טלוויזיה", "שידת טלויזיה", "ויטרינה"),
 }
 
-# Deterministic negative keywords to block cross-category false positives (e.g. bookshelf-desk in coffee-table search)
+# Deterministic negative keywords to block cross-category false positives (e.g. bookshelf-desk or lamp in coffee-table search)
 FURNITURE_EXCLUDE_KEYWORDS = {
     "ספה": ("שולחן", "מזנון", "ספרייה", "ספריה", "ארון", "שטיח", "וילון"),
     "כורסה": ("שולחן", "ארון", "ספרייה", "ספריה"),
-    "שולחן סלון": ("כתיבה", "מחשב", "משרד", "אוכל", "פינת אוכל", "מטבח", "ספרייה", "ספריה", "איפור", "החתלה", "טניס", "פינג פונג", "סנוקר", "גיהוץ"),
-    "שולחן כתיבה": ("סלון", "קפה", "אוכל", "פינת אוכל", "החתלה", "איפור", "גיהוץ"),
-    "שולחן אוכל": ("כתיבה", "מחשב", "סלון", "קפה", "החתלה", "איפור", "גיהוץ"),
+    "שולחן סלון": ("כתיבה", "מחשב", "משרד", "אוכל", "פינת אוכל", "מטבח", "ספרייה", "ספריה", "איפור", "החתלה", "טניס", "פינג פונג", "סנוקר", "גיהוץ", "מנורת", "מנורה", "מעמד", "משטח"),
+    "שולחן כתיבה": ("סלון", "קפה", "אוכל", "פינת אוכל", "החתלה", "איפור", "גיהוץ", "מנורת", "מנורה"),
+    "שולחן אוכל": ("כתיבה", "מחשב", "סלון", "קפה", "החתלה", "איפור", "גיהוץ", "מנורת", "מנורה"),
     "כיסא מחשב": ("אוכל", "בר", "תינוק", "בטיחות", "רכב", "אמבטיה"),
     "כיסאות": ("תינוק", "בטיחות", "רכב", "אמבטיה", "גלגלים"),
     "מיטה": ("תינוק", "כלב", "חתול", "בובה"),
@@ -57,7 +57,7 @@ FURNITURE_EXCLUDE_KEYWORDS = {
 }
 
 
-# Global negative keywords: block "Wanted" ads and small accessories/parts across ALL furniture categories
+# Global negative keywords: block "Wanted" ads, baby gear, lamps & small accessories/parts across ALL furniture categories
 GLOBAL_EXCLUDE_KEYWORDS = (
     "מחפש ",
     "מחפשת ",
@@ -77,19 +77,32 @@ GLOBAL_EXCLUDE_KEYWORDS = (
     "ידיות ל",
     "זכוכית בלבד",
     "חלקי חילוף",
+    "מתאם ",
+    "מתאמים ",
+    "עגלת ",
+    "סלקל",
+    "מנורת שולחן",
+    "אהיל",
+    "צעצוע",
+    "תחפושת",
 )
 
 
 def _title_matches_category(title: str, furniture_type: str) -> bool:
-    """Deterministic inclusion + exclusion keyword gate (also blocks Wanted ads & accessories)."""
-    t = f" {title.strip()} "
+    """Deterministic word-boundary inclusion + exclusion keyword gate (blocks Wanted ads, baby gear & lamps)."""
+    norm_title = re.sub(r"[־\-–/+]+", " ", title)
+    t = f" {norm_title.strip()} "
     if any(g in t for g in GLOBAL_EXCLUDE_KEYWORDS):
         return False
     keywords = FURNITURE_KEYWORDS.get(furniture_type, (furniture_type.split()[0],))
     excludes = FURNITURE_EXCLUDE_KEYWORDS.get(furniture_type, ())
-    if not any(kw in title for kw in keywords):
+    has_kw = any(
+        re.search(rf"(?:^|[\s,.:;()\"'])[בוהלמכש]?{re.escape(kw)}(?:$|[\s,.:;()\"'!?])", norm_title)
+        for kw in keywords
+    )
+    if not has_kw:
         return False
-    if any(ex in title for ex in excludes):
+    if any(ex in norm_title for ex in excludes):
         return False
     return True
 
@@ -182,8 +195,13 @@ def scan_lamesira_live_with_status(furniture_type: str, city: str, limit: int = 
                 if not _title_matches_category(title, furniture_type):
                     continue
                 seen_urls.add(full_url)
-                parent_text = a.parent.parent.get_text(" ", strip=True) if (a.parent and a.parent.parent) else ""
-                detected_city = normalize_city(parent_text) or ""
+                # Inspect only this card's own text (never climb to a multi-card grid container!)
+                card_text = title
+                if a.parent:
+                    p_txt = " ".join(a.parent.get_text(" ", strip=True).split())
+                    if len(p_txt) <= 260:
+                        card_text = p_txt
+                detected_city = normalize_city(card_text) or ""
                 results.append(
                     RawMatchInput(
                         source_site="למסירה",

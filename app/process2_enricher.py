@@ -12,7 +12,7 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
-from PIL import Image
+from PIL import Image, ImageOps
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.cities import (
@@ -82,16 +82,93 @@ class ExtractedAttributesGate(BaseModel):
     floor_no_elevator: bool
     neighborhood: str = Field(default="", max_length=80)
     short_summary_he: str = Field(default="", max_length=240)
+    dimensions_text: str = Field(default="", max_length=140)
+    pickup_details: str = Field(default="", max_length=140)
     category_match: bool = True
     visual_style_match: Literal["גבוהה", "בינונית", "נמוכה", "לא צוין"] = "לא צוין"
     color_match: Literal["גבוהה", "בינונית", "נמוכה", "לא צוין"] = "לא צוין"
     shape_match: Literal["גבוהה", "בינונית", "נמוכה", "לא צוין"] = "לא צוין"
     material_style_match: Literal["גבוהה", "בינונית", "נמוכה", "לא צוין"] = "לא צוין"
 
-    @field_validator("neighborhood", "short_summary_he", mode="before")
+    @field_validator("neighborhood", mode="before")
     @classmethod
-    def clean_text(cls, v: Any) -> str:
+    def clean_neighborhood(cls, v: Any) -> str:
+        return str(v or "").strip()[:80]
+
+    @field_validator("dimensions_text", "pickup_details", mode="before")
+    @classmethod
+    def clean_spec(cls, v: Any) -> str:
+        return str(v or "").strip()[:140]
+
+    @field_validator("short_summary_he", mode="before")
+    @classmethod
+    def clean_summary(cls, v: Any) -> str:
         return str(v or "").strip()[:240]
+
+
+def extract_structured_specs(title: str, description: str) -> tuple[str, str]:
+    """
+    Deterministic zero-loss extractor for real secondhand furniture specs:
+    1. Dimensions: רוחב / אורך / עומק / גובה / קוטר (and NxM fallback)
+    2. Pickup logistics: קומה / מעלית / צורך בפירוק
+    """
+    blob = f"{title or ''} | {description or ''}"
+    # Remove trailing related-ad chunks if any old scraped descriptions contain them
+    for cut_marker in ("עוד מודעות מאותה קטגוריה", "דיווח על מודעה", "מכירים מישהו"):
+        if cut_marker in blob:
+            blob = blob.split(cut_marker, 1)[0]
+
+    # 1. Dimensions (named Hebrew axes)
+    dim_parts: list[str] = []
+    seen_axes: set[str] = set()
+    axis_pattern = re.compile(
+        r"(רוחב|אורך|עומק|גובה|קוטר)\s*[:\-–]?\s*"
+        r"(\d+(?:[.,]\d+)?(?:\s*(?:ס\"מ|ס''מ|סמ|מ'|מטר|מטרים|cm|m))?"
+        r"(?:\s*(?:ו[-\s]?|עד\s*)\d+(?:[.,]\d+)?(?:\s*(?:ס\"מ|ס''מ|סמ|מ'|מטר))?)?)"
+    )
+    for m in axis_pattern.finditer(blob):
+        axis = m.group(1)
+        val = " ".join(m.group(2).strip().split())
+        if axis in seen_axes or not val:
+            continue
+        seen_axes.add(axis)
+        dim_parts.append(f"{axis} {val}")
+
+    if not dim_parts:
+        # Fallback for patterns like "140x200" or "120*60*75"
+        mx = re.search(r"\b(\d{2,3}(?:[.,]\d)?\s*[xX×*]\s*\d{2,3}(?:[.,]\d)?(?:\s*[xX×*]\s*\d{2,3}(?:[.,]\d)?)?)\b", blob)
+        if mx:
+            clean_mx = re.sub(r"\s*[xX×*]\s*", "×", mx.group(1))
+            dim_parts.append(f'{clean_mx} ס"מ')
+
+    dimensions_text = " · ".join(dim_parts)
+    # Add ס"מ suffix cleanly if dimensions are bare numbers >= 15 without an explicit unit
+    if dimensions_text and not any(u in dimensions_text for u in ('ס"מ', "ס''מ", "סמ", "מ'", "מטר", "cm", "m")):
+        nums = [float(n.replace(",", ".")) for n in re.findall(r"\d+(?:[.,]\d+)?", dimensions_text)]
+        if nums and all(n >= 15 for n in nums):
+            dimensions_text = f'{dimensions_text} ס"מ'
+
+    # 2. Pickup details (floor, elevator, disassembly)
+    pickup_parts: list[str] = []
+    if re.search(r"קומת\s*קרקע|קומה\s*[:\-]?\s*(?:0|קרקע)", blob):
+        pickup_parts.append("קומת קרקע")
+    else:
+        fl = re.search(r"קומה\s*[:\-]?\s*(\d{1,2})\b", blob)
+        if fl:
+            pickup_parts.append(f"קומה {fl.group(1)}")
+
+    if re.search(r"ללא\s+מעלית|בלי\s+מעלית|אין\s+מעלית|יש\s+מעלית\?\s*לא", blob):
+        pickup_parts.append("ללא מעלית")
+    elif re.search(r"עם\s+מעלית|יש\s+מעלית\?\s*(?:כן|מעלית|יש)|יש\s+מעלית(?!\?)", blob):
+        pickup_parts.append("יש מעלית")
+
+    if re.search(r"נדרש\s+פירוק\?\s*כן|דורש\s+פירוק|נדרש\s+פירוק(?!\?)|צריך\s+פירוק|יש\s+לפרק", blob):
+        pickup_parts.append("נדרש פירוק")
+    elif re.search(r"נדרש\s+פירוק\?\s*לא|ללא\s+פירוק|אין\s+צורך\s+בפירוק|לא\s+נדרש\s+פירוק", blob):
+        pickup_parts.append("ללא פירוק")
+
+    pickup_details = " · ".join(pickup_parts)
+    return dimensions_text[:140], pickup_details[:140]
 
 
 SOLD_OR_INACTIVE_PHRASES = (
@@ -160,24 +237,44 @@ def fetch_listing_page_details(
                     image_url = urljoin(url, src)
                     break
 
-        # 3. Extract description text
+        # 3. Extract full listing description without pulling related-ads cards at bottom of page
         og_desc = soup.find("meta", attrs={"property": "og:description"}) or soup.find(
             "meta", attrs={"name": "description"}
         )
+        og_text = og_desc["content"].strip() if (og_desc and og_desc.get("content")) else ""
+        # Extract authoritative listing city from og:description (e.g. "למסירה בחינם בגן יבנה · ...")
+        page_city = ""
+        city_head = og_text.split("·", 1)[0].split(":", 1)[0] if og_text else ""
+        if city_head:
+            page_city = normalize_city(city_head) or ""
+
         desc_parts = []
-        if og_desc and og_desc.get("content"):
-            desc_parts.append(og_desc["content"].strip())
+        if og_text:
+            desc_parts.append(og_text)
 
-        for selector in (".description", ".objectDescription", ".item-description", "article", "main"):
-            el = soup.select_one(selector)
-            if el:
-                txt = " ".join(el.get_text(" ", strip=True).split())
-                if len(txt) > 20:
-                    desc_parts.append(txt[:800])
-                    break
+        is_lemesira = "lemesira.co.il" in url.lower() or "lamesira.co.il" in url.lower()
+        if is_lemesira:
+            main_el = soup.select_one("main")
+            if main_el:
+                main_txt = " ".join(main_el.get_text(" ", strip=True).split())
+                for stop_tok in ("פורסם על ידי", "דיווח על מודעה", "מכירים מישהו", "עוד מודעות מאותה קטגוריה"):
+                    if stop_tok in main_txt:
+                        main_txt = main_txt.split(stop_tok, 1)[0].strip()
+                if not page_city:
+                    page_city = normalize_city(main_txt[:140]) or ""
+                if len(main_txt) > 20:
+                    desc_parts.append(main_txt[:900])
+        else:
+            for selector in (".description", ".objectDescription", ".item-description", "main"):
+                el = soup.select_one(selector)
+                if el:
+                    txt = " ".join(el.get_text(" ", strip=True).split())
+                    if len(txt) > 20:
+                        desc_parts.append(txt[:800])
+                        break
 
-        full_desc = " | ".join(dict.fromkeys([d for d in desc_parts if d]))[:900]
-        return {"ok": True, "image_url": image_url, "description": full_desc}
+        full_desc = " | ".join(dict.fromkeys([d for d in desc_parts if d]))[:1200]
+        return {"ok": True, "image_url": image_url, "description": full_desc, "page_city": page_city}
     except Exception as exc:
         return {"ok": False, "error": f"FETCH_ERROR: {exc}"}
 
@@ -215,7 +312,7 @@ def verify_image_url_reachable(
         if not raw or len(raw) < 2_000:
             return False, f"IMAGE_TOO_SMALL:{len(raw)}B", ""
         with Image.open(BytesIO(raw)) as img:
-            rgb = img.convert("RGB")
+            rgb = ImageOps.exif_transpose(img).convert("RGB")
             rgb.thumbnail((1024, 1024))
             fname = f"prod_{(cache_key or sha256_text(image_url))[:16]}.jpg"
             dest = UPLOADS_DIR / fname
@@ -249,12 +346,18 @@ def _deterministic_heuristic_extract(title: str, description: str, furniture_typ
         size = "בינוני"
 
     no_elev = bool(re.search(r"ללא מעלית|בלי מעלית|אין מעלית|יש מעלית\?\s*לא", blob))
-    summary = (description or title).strip()[:160]
+    det_dims, det_pickup = extract_structured_specs(title, description)
+    clean_desc = re.sub(r"•\s*(?:רוחב|גובה|עומק|קומה)\s*:\s*(?=,|•|$)", "", description or "")
+    clean_desc = re.sub(r"•\s*(?:יש מעלית\?|נדרש פירוק\?)\s*(?=•|$)", "", clean_desc)
+    clean_desc = re.sub(r"[,\s•]+", " ", clean_desc).strip()
+    summary = (clean_desc or title).strip()[:220]
     return {
         "item_condition": cond,
         "size_class": size,
         "floor_no_elevator": no_elev,
         "neighborhood": "",
+        "dimensions_text": det_dims,
+        "pickup_details": det_pickup,
         "short_summary_he": summary,
     }
 
@@ -279,7 +382,7 @@ def _load_small_jpeg_b64(image_ref: str, max_dim: int = 512) -> Optional[str]:
                 return None
             raw = p.read_bytes()
         with Image.open(io.BytesIO(raw)) as img:
-            rgb = img.convert("RGB")
+            rgb = ImageOps.exif_transpose(img).convert("RGB")
             rgb.thumbnail((max_dim, max_dim))
             out = io.BytesIO()
             rgb.save(out, format="JPEG", quality=80)
@@ -339,7 +442,9 @@ def extract_attributes_with_gemini(
         '- "size_class": אחד מהערכים המדויקים בלבד: "קטן", "בינוני", "גדול"\n'
         '- "floor_no_elevator": true או false\n'
         '- "neighborhood": שם השכונה אם מוזכר, אחרת מחרוזת ריקה\n'
-        '- "short_summary_he": סיכום קצר בעברית עד 120 תווים\n'
+        '- "dimensions_text": כל המידות שמופיעות במודעה (רוחב, אורך, עומק, גובה, קוטר) בפורמט קצר ומדויק למשל "רוחב 143 · עומק 41 · גובה 64 ס\\"מ"; אל תשמיט אף מידה! אם אין מידות במודעה החזר מחרוזת ריקה\n'
+        '- "pickup_details": פרטי איסוף חשובים אם מופיעים (קומה, יש/ללא מעלית, נדרש/ללא פירוק) בפורמט קצר למשל "קומה 3 · יש מעלית · ללא פירוק"; אחרת מחרוזת ריקה\n'
+        '- "short_summary_he": תיאור תמציתי ומועיל בעברית עד 200 תווים שכולל את כל הפרטים החשובים מהמודעה (מידות מלאות, חומר/צבע, תכונות מיוחדות כמו ארגז מצעים/נפתחת למיטה/מדפים, מצב/פגמים ואיסוף) בלי להשמיט נתונים מספריים\n'
         f"{vision_instructions}\n"
         f"סוג מבוקש: {furniture_type}\n"
         f"כותרת: {title}\n"
@@ -468,14 +573,16 @@ def run_process2_enrich(
             quarantined_count += 1
             continue
 
-        # Deep fetch real image & description from listing page if not already provided
+        # Deep fetch real image, full description & authoritative listing city from listing page
         image_url = (m.image_url or "").strip()
         description = (m.description or "").strip()
+        page_city = ""
         if not skip_network_fetch and (not image_url or not description):
             page_info = fetch_listing_page_details(m.listing_url)
             if page_info.get("ok"):
                 image_url = image_url or page_info.get("image_url", "")
                 description = description or page_info.get("description", "")
+                page_city = page_info.get("page_city", "")
 
         # GATE 2B: Deterministic Sold / Already Given Away Listing Gate
         if is_listing_sold_or_inactive(m.title, description):
@@ -516,8 +623,8 @@ def run_process2_enrich(
             quarantined_count += 1
             continue
 
-        # GATE 4: City Normalization Gate
-        norm_city = normalize_city(m.raw_city) or normalize_city(description)
+        # GATE 4: City Normalization Gate (authoritative page city beats listing-grid guess!)
+        norm_city = normalize_city(page_city) or normalize_city(m.raw_city) or normalize_city(description)
         if not norm_city:
             add_quarantine(
                 search_id=payload.search_id,
@@ -583,6 +690,13 @@ def run_process2_enrich(
         eff_shape = "" if validated_attrs.shape_match == "לא צוין" else validated_attrs.shape_match
         eff_mat = "" if validated_attrs.material_style_match == "לא צוין" else validated_attrs.material_style_match
 
+        # Zero-loss deterministic merge for dimensions & pickup specs (never drop depth/height/floor!)
+        det_dims, det_pickup = extract_structured_specs(m.title, description)
+        ai_dims = (validated_attrs.dimensions_text or "").strip()
+        ai_pickup = (validated_attrs.pickup_details or "").strip()
+        final_dims = det_dims if (det_dims and len(re.findall(r"\d+", det_dims)) >= len(re.findall(r"\d+", ai_dims))) else (ai_dims or det_dims)
+        final_pickup = det_pickup if (det_pickup and len(det_pickup) >= len(ai_pickup)) else (ai_pickup or det_pickup)
+
         # PURE DETERMINISTIC CORE (ZERO AI): Distance, Delivery Cost, Pure Visual Fit Score
         dist_km = haversine_km(user_city, norm_city)
         if dist_km is None:
@@ -609,11 +723,12 @@ def run_process2_enrich(
                 INSERT INTO catalog_items (
                     search_id, source_site, title, city, neighborhood,
                     listing_url, url_hash, image_url, description, short_summary_he,
+                    dimensions_text, pickup_details,
                     item_condition, size_class, floor_no_elevator, style_match_level,
                     color_match, shape_match, material_style_match,
                     price_ils, distance_km, estimated_delivery_ils, total_cost_ils,
                     fit_score, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     payload.search_id,
@@ -626,6 +741,8 @@ def run_process2_enrich(
                     image_url,
                     description,
                     validated_attrs.short_summary_he or m.title,
+                    final_dims,
+                    final_pickup,
                     validated_attrs.item_condition,
                     validated_attrs.size_class,
                     1 if validated_attrs.floor_no_elevator else 0,

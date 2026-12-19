@@ -31,8 +31,10 @@ def get_settings() -> dict:
         "CLOUDFLARE_FALLBACK_MODEL": os.getenv(
             "CLOUDFLARE_FALLBACK_MODEL", "@cf/black-forest-labs/flux-2-klein-9b"
         ).strip(),
-        "MONTHLY_IMAGE_LIMIT": int(os.getenv("MONTHLY_IMAGE_LIMIT", "290")),
-        "IMAGE_ALERT_THRESHOLD_REMAINING": int(os.getenv("IMAGE_ALERT_THRESHOLD_REMAINING", "100")),
+        "DAILY_NEURONS_LIMIT": int(os.getenv("DAILY_NEURONS_LIMIT", "10000")),
+        "NEURONS_PER_PRIMARY_IMAGE": int(os.getenv("NEURONS_PER_PRIMARY_IMAGE", "89")),
+        "NEURONS_PER_FALLBACK_IMAGE": int(os.getenv("NEURONS_PER_FALLBACK_IMAGE", "1550")),
+        "DAILY_IMAGE_ALERT_THRESHOLD_REMAINING": int(os.getenv("DAILY_IMAGE_ALERT_THRESHOLD_REMAINING", "5")),
         "MAKE_WEBHOOK_URL": os.getenv("MAKE_WEBHOOK_URL", "").strip(),
         "WEBHOOK_SHARED_SECRET": os.getenv("WEBHOOK_SHARED_SECRET", "group14-partb-secret").strip(),
         "SMTP_HOST": os.getenv("SMTP_HOST", "smtp.gmail.com").strip(),

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Optional, Tuple
 
 # Deterministic coordinate lookup table for Israeli cities (lat, lon)
@@ -77,6 +78,16 @@ ISRAEL_CITIES: dict[str, Tuple[float, float]] = {
     "אבן יהודה": (32.269700, 34.887800),
     "תל מונד": (32.250000, 34.916700),
     "בית שמש": (31.747000, 34.988100),
+    "באר יעקב": (31.942200, 34.835800),
+    "גני תקווה": (32.060000, 34.871900),
+    "קריית טבעון": (32.722200, 35.127800),
+    "מגדל העמק": (32.675600, 35.240300),
+    "רמת ישי": (32.704700, 35.170600),
+    "קדימה צורן": (32.276700, 34.912500),
+    "חריש": (32.459700, 35.043900),
+    "עתלית": (32.687500, 34.938900),
+    "ירוחם": (30.987800, 34.931700),
+    "מצפה רמון": (30.610000, 34.801700),
 }
 
 # Canonical UI city list (deduplicated)
@@ -92,6 +103,7 @@ def normalize_city(raw_city: str) -> Optional[str]:
         .replace("״", '"')
         .replace("'", "")
         .replace("–", "-")
+        .replace("־", "-")
         .replace("קרית ", "קריית ")
         .replace("פתח תקוה", "פתח תקווה")
         .replace("פתח-תקווה", "פתח תקווה")
@@ -100,12 +112,13 @@ def normalize_city(raw_city: str) -> Optional[str]:
     )
     if cleaned in ISRAEL_CITIES:
         return "תל אביב-יפו" if cleaned == "תל אביב" else cleaned
-    # Match longest city name first so "גן יבנה" beats "יבנה" and "תל מונד" beats shorter substrings
+    # Match longest city name first with Hebrew word/prefix boundary (prevents "לוד" inside "קלוד" or "עכו" inside "מעכוב")
     for city in sorted(ISRAEL_CITIES.keys(), key=len, reverse=True):
-        if city in cleaned:
+        pat = rf"(?:^|[\s,·.\-:/()\"'•])[במלכה]?{re.escape(city)}(?:$|[\s,·.\-:/()\"'•!?])"
+        if re.search(pat, cleaned):
             return "תל אביב-יפו" if city == "תל אביב" else city
     for city in sorted(ISRAEL_CITIES.keys(), key=len, reverse=True):
-        if len(cleaned) >= 3 and cleaned in city:
+        if len(cleaned) >= 4 and cleaned in city:
             return "תל אביב-יפו" if city == "תל אביב" else city
     return None
 

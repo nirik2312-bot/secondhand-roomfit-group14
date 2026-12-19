@@ -33,7 +33,12 @@ from app.db import (
     sha256_bytes,
     utc_now_iso,
 )
-from app.process2_enricher import RawMatchInput, RawMatchesWebhookPayload, run_process2_enrich
+from app.process2_enricher import (
+    RawMatchInput,
+    RawMatchesWebhookPayload,
+    extract_structured_specs,
+    run_process2_enrich,
+)
 from app.process3_stager import get_quota_status, run_process3_stage_item
 
 init_db()
@@ -68,8 +73,15 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
     )
     return JSONResponse(
         status_code=500,
-        content={"ok": False, "detail": "אירעה תקלה בלתי צפויה בשרת. האירוע תועד בלוג המערכת."},
+        content={"ok": False, "detail": "אירעה תקלה זמנית – נסו שוב בעוד רגע."},
     )
+
+
+def _public_media_url(path_or_url: str, base_url: str) -> str:
+    s = (path_or_url or "").strip()
+    if s.startswith(("http://", "https://")):
+        return s
+    return f"{base_url.rstrip('/')}{s}"
 
 
 class StageItemRequest(BaseModel):
@@ -208,7 +220,7 @@ def list_active_requests(
     out = []
     for r in rows:
         d = dict(r)
-        d["inspiration_image_url"] = f"{base}{d['inspiration_image_path']}"
+        d["inspiration_image_url"] = _public_media_url(d["inspiration_image_path"], base)
         out.append(d)
     return out
 
@@ -275,7 +287,7 @@ def create_search(
             "city": norm_city,
             "max_cost_ils": int(max_cost_ils),
             "user_email": user_email.strip(),
-            "inspiration_image_url": f"{settings['PUBLIC_BASE_URL']}{insp_url}",
+            "inspiration_image_url": _public_media_url(insp_url, settings["PUBLIC_BASE_URL"]),
             "callback_url": f"{settings['PUBLIC_BASE_URL']}/api/webhook/raw-matches",
             "trigger_source": "web_app_submit",
         }
@@ -514,6 +526,12 @@ def _query_catalog(
     out = []
     for r in rows:
         d = dict(r)
+        if not d.get("dimensions_text") or not d.get("pickup_details"):
+            det_dims, det_pickup = extract_structured_specs(d.get("title", ""), d.get("description", ""))
+            if not d.get("dimensions_text"):
+                d["dimensions_text"] = det_dims
+            if not d.get("pickup_details"):
+                d["pickup_details"] = det_pickup
         d["score_breakdown"] = calculate_fit_score_breakdown(
             style_match_level=d.get("style_match_level", "בינונית"),
             has_valid_image=bool(d.get("image_url")),
@@ -563,7 +581,7 @@ def api_stage_item(
                 (req.item_id, cid),
             ).fetchone()
         if not owned:
-            raise HTTPException(status_code=404, detail="הפריט לא נמצא בחשבון שלך")
+            raise HTTPException(status_code=404, detail="הפריט לא נמצא.")
     try:
         result = run_process3_stage_item(req.item_id)
         code = 200 if result.get("ok") else 422
@@ -615,6 +633,8 @@ def export_catalog_csv(
         "total_cost_ils",
         "item_condition",
         "size_class",
+        "dimensions_text",
+        "pickup_details",
         "fit_score",
         "listing_url",
         "image_url",
