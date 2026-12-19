@@ -52,7 +52,7 @@ app.mount("/media/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploa
 app.mount("/media/staged", StaticFiles(directory=str(STAGED_DIR)), name="staged")
 
 
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB deterministic cap
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB deterministic cap (accommodates 48MP mobile cameras before downscaling)
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
@@ -87,7 +87,7 @@ def _save_upload(upload: UploadFile, prefix: str) -> tuple[str, str]:
     if not raw:
         raise HTTPException(status_code=400, detail="קובץ התמונה ריק.")
     if len(raw) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=400, detail="גודל התמונה חורג מהמותר (מקסימום 10MB).")
+        raise HTTPException(status_code=400, detail="גודל התמונה חורג מהמותר (מקסימום 15MB).")
 
     try:
         with Image.open(io.BytesIO(raw)) as img:
@@ -473,9 +473,10 @@ def _query_catalog(
         d = dict(r)
         d["score_breakdown"] = calculate_fit_score_breakdown(
             style_match_level=d.get("style_match_level", "בינונית"),
-            distance_km=float(d.get("distance_km", 0.0)),
-            item_condition=d.get("item_condition", "לא צוין"),
             has_valid_image=bool(d.get("image_url")),
+            color_match=d.get("color_match", ""),
+            shape_match=d.get("shape_match", ""),
+            material_style_match=d.get("material_style_match", ""),
         )
         out.append(d)
     return out

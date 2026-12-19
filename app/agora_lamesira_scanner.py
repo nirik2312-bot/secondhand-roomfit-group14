@@ -26,19 +26,72 @@ AGORA_SEARCH_TERMS = {
 }
 
 FURNITURE_KEYWORDS = {
-    "ספה": ("ספה", "ספות", "ספת", "סלון", "רביצה", "כורס"),
-    "כורסה": ("כורס", "ספה", "הדום"),
-    "שולחן סלון": ("שולחן", "סלון", "קפה"),
-    "שולחן כתיבה": ("שולחן", "כתיבה", "מחשב", "עבודה", "משרד"),
-    "שולחן אוכל": ("שולחן", "אוכל", "פינת אוכל"),
-    "כיסא מחשב": ("כיסא", "כסא", "מחשב", "משרד"),
-    "כיסאות": ("כיסא", "כסא", "שרפרף"),
+    "ספה": ("ספה", "ספות", "ספת", "סלון", "רביצה"),
+    "כורסה": ("כורס", "הדום"),
+    "שולחן סלון": ("שולחן סלון", "שולחן קפה", "שולחן צד", "שולחן"),
+    "שולחן כתיבה": ("שולחן כתיבה", "שולחן מחשב", "שולחן עבודה", "שולחן משרדי", "שולחן"),
+    "שולחן אוכל": ("שולחן אוכל", "פינת אוכל", "שולחן מטבח"),
+    "כיסא מחשב": ("כיסא מחשב", "כסא מחשב", "כיסא משרדי", "כסא משרדי", "כיסא גיימינג", "כסא גיימינג"),
+    "כיסאות": ("כיסא", "כסא", "כיסאות", "כסאות", "שרפרף"),
     "מיטה": ("מיטה", "מיטת", "מזרן", "מזרון"),
     "ארון": ("ארון", "ארונית", "מלתחה"),
-    "שידה / קומודה": ("שידה", "קומודה", "שידת", "מגירות", "ארונית"),
-    "ספרייה / מדפים": ("ספרי", "מדף", "מדפים", "כוננית", "כונניות"),
-    "מזנון": ("מזנון", "שידת טלוויזיה", "ויטרינה"),
+    "שידה / קומודה": ("שידה", "קומודה", "שידת", "מגירות"),
+    "ספרייה / מדפים": ("ספרייה", "ספריה", "מדף", "מדפים", "כוננית", "כונניות"),
+    "מזנון": ("מזנון", "שידת טלוויזיה", "שידת טלויזיה", "ויטרינה"),
 }
+
+# Deterministic negative keywords to block cross-category false positives (e.g. bookshelf-desk in coffee-table search)
+FURNITURE_EXCLUDE_KEYWORDS = {
+    "ספה": ("שולחן", "מזנון", "ספרייה", "ספריה", "ארון", "שטיח", "וילון"),
+    "כורסה": ("שולחן", "ארון", "ספרייה", "ספריה"),
+    "שולחן סלון": ("כתיבה", "מחשב", "משרד", "אוכל", "פינת אוכל", "מטבח", "ספרייה", "ספריה", "איפור", "החתלה", "טניס", "פינג פונג", "סנוקר", "גיהוץ"),
+    "שולחן כתיבה": ("סלון", "קפה", "אוכל", "פינת אוכל", "החתלה", "איפור", "גיהוץ"),
+    "שולחן אוכל": ("כתיבה", "מחשב", "סלון", "קפה", "החתלה", "איפור", "גיהוץ"),
+    "כיסא מחשב": ("אוכל", "בר", "תינוק", "בטיחות", "רכב", "אמבטיה"),
+    "כיסאות": ("תינוק", "בטיחות", "רכב", "אמבטיה", "גלגלים"),
+    "מיטה": ("תינוק", "כלב", "חתול", "בובה"),
+    "ארון": ("חשמל", "תקשורת", "מפתחות"),
+    "שידה / קומודה": ("החתלה",),
+    "ספרייה / מדפים": (),
+    "מזנון": (),
+}
+
+
+# Global negative keywords: block "Wanted" ads and small accessories/parts across ALL furniture categories
+GLOBAL_EXCLUDE_KEYWORDS = (
+    "מחפש ",
+    "מחפשת ",
+    "דרוש ",
+    "דרושה ",
+    "זקוק ",
+    "זקוקה ",
+    "כיסוי ל",
+    "כיסויים ל",
+    "כרית ל",
+    "כריות ל",
+    "מפת שולחן",
+    "מפה ל",
+    "רגל ל",
+    "רגליים ל",
+    "ידית ל",
+    "ידיות ל",
+    "זכוכית בלבד",
+    "חלקי חילוף",
+)
+
+
+def _title_matches_category(title: str, furniture_type: str) -> bool:
+    """Deterministic inclusion + exclusion keyword gate (also blocks Wanted ads & accessories)."""
+    t = f" {title.strip()} "
+    if any(g in t for g in GLOBAL_EXCLUDE_KEYWORDS):
+        return False
+    keywords = FURNITURE_KEYWORDS.get(furniture_type, (furniture_type.split()[0],))
+    excludes = FURNITURE_EXCLUDE_KEYWORDS.get(furniture_type, ())
+    if not any(kw in title for kw in keywords):
+        return False
+    if any(ex in title for ex in excludes):
+        return False
+    return True
 
 
 def scan_agora_live_with_status(furniture_type: str, city: str, limit: int = 5) -> tuple[list[RawMatchInput], str]:
@@ -68,18 +121,17 @@ def scan_agora_live_with_status(furniture_type: str, city: str, limit: int = 5) 
             title = " ".join(a.get_text(" ", strip=True).split())
             if len(title) < 2:
                 continue
-            if not any(kw in title for kw in keywords):
+            if not _title_matches_category(title, furniture_type):
                 continue
             seen_urls.add(full_url)
             parent_text = a.parent.get_text(" ", strip=True) if a.parent else ""
             detected_city = normalize_city(parent_text) or ""
-            match_level = "גבוהה" if furniture_type.split()[0][:3] in title else "בינונית"
             results.append(
                 RawMatchInput(
                     source_site="אגורה",
                     title=title[:120],
                     raw_city=detected_city,
-                    style_match_level=match_level,
+                    style_match_level="בינונית",
                     listing_url=full_url,
                     price_ils=0,
                 )
@@ -107,7 +159,7 @@ def scan_lamesira_live_with_status(furniture_type: str, city: str, limit: int = 
     seen_urls: set[str] = set()
     last_err = ""
 
-    for page in (1, 2, 3):
+    for page in (1, 2, 3, 4, 5, 6):
         search_url = f"https://lemesira.co.il/listings?page={page}"
         try:
             resp = requests.get(search_url, headers=HTTP_HEADERS, timeout=14)
@@ -127,18 +179,17 @@ def scan_lamesira_live_with_status(furniture_type: str, city: str, limit: int = 
                     continue
                 if full_url in seen_urls:
                     continue
-                if not any(kw in title for kw in keywords):
+                if not _title_matches_category(title, furniture_type):
                     continue
                 seen_urls.add(full_url)
                 parent_text = a.parent.parent.get_text(" ", strip=True) if (a.parent and a.parent.parent) else ""
                 detected_city = normalize_city(parent_text) or ""
-                match_level = "גבוהה" if furniture_type.split()[0][:3] in title else "בינונית"
                 results.append(
                     RawMatchInput(
                         source_site="למסירה",
                         title=title[:120],
                         raw_city=detected_city,
-                        style_match_level=match_level,
+                        style_match_level="בינונית",
                         listing_url=full_url,
                         price_ils=0,
                     )

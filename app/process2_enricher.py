@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import io
 import json
 import re
 import time
@@ -10,6 +12,7 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from PIL import Image
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.cities import (
@@ -72,18 +75,41 @@ class RawMatchesWebhookPayload(BaseModel):
 
 
 class ExtractedAttributesGate(BaseModel):
-    """Strict deterministic Pydantic gate validated AFTER the Gemini extraction step."""
+    """Strict deterministic Pydantic gate validated AFTER the Gemini extraction & vision step."""
 
     item_condition: Literal["כמו חדש", "טוב", "דורש תיקון", "לא צוין"]
     size_class: Literal["קטן", "בינוני", "גדול"]
     floor_no_elevator: bool
     neighborhood: str = Field(default="", max_length=80)
     short_summary_he: str = Field(default="", max_length=240)
+    category_match: bool = True
+    visual_style_match: Literal["גבוהה", "בינונית", "נמוכה", "לא צוין"] = "לא צוין"
+    color_match: Literal["גבוהה", "בינונית", "נמוכה", "לא צוין"] = "לא צוין"
+    shape_match: Literal["גבוהה", "בינונית", "נמוכה", "לא צוין"] = "לא צוין"
+    material_style_match: Literal["גבוהה", "בינונית", "נמוכה", "לא צוין"] = "לא צוין"
 
     @field_validator("neighborhood", "short_summary_he", mode="before")
     @classmethod
     def clean_text(cls, v: Any) -> str:
         return str(v or "").strip()[:240]
+
+
+SOLD_OR_INACTIVE_PHRASES = (
+    "הפריט נמסר",
+    "נמסר בהצלחה",
+    "כבר נמסר",
+    "מודעה זו אינה פעילה",
+    "המודעה אינה פעילה",
+    "המודעה הוסרה",
+    "לא רלוונטי",
+    "לא אקטואלי",
+)
+
+
+def is_listing_sold_or_inactive(title: str, description: str) -> bool:
+    """Deterministic gate catching already-given-away / closed listings still returning HTTP 200."""
+    blob = f"{title} {description}"
+    return any(phrase in blob for phrase in SOLD_OR_INACTIVE_PHRASES)
 
 
 def is_allowed_listing_url(url: str) -> bool:
@@ -233,15 +259,48 @@ def _deterministic_heuristic_extract(title: str, description: str, furniture_typ
     }
 
 
+def _load_small_jpeg_b64(image_ref: str, max_dim: int = 512) -> Optional[str]:
+    """Safely loads a local (/media/uploads/...) or remote image as compact base64 JPEG for Gemini Vision."""
+    if not image_ref:
+        return None
+    try:
+        from app.config import UPLOADS_DIR
+
+        if image_ref.startswith("/media/uploads/"):
+            raw = (UPLOADS_DIR / image_ref.split("/media/uploads/", 1)[1]).read_bytes()
+        elif image_ref.startswith("http"):
+            r = requests.get(image_ref, headers=HTTP_HEADERS, timeout=10)
+            if r.status_code != 200 or not r.content:
+                return None
+            raw = r.content
+        else:
+            p = Path(image_ref)
+            if not p.exists():
+                return None
+            raw = p.read_bytes()
+        with Image.open(io.BytesIO(raw)) as img:
+            rgb = img.convert("RGB")
+            rgb.thumbnail((max_dim, max_dim))
+            out = io.BytesIO()
+            rgb.save(out, format="JPEG", quality=80)
+            return base64.b64encode(out.getvalue()).decode("ascii")
+    except Exception:
+        return None
+
+
 def extract_attributes_with_gemini(
     *,
     title: str,
     description: str,
     furniture_type: str,
+    inspiration_image_ref: str = "",
+    item_image_ref: str = "",
 ) -> tuple[dict[str, Any], str]:
     """
-    AI step in Process 2: extracts structured JSON fields from unstructured Hebrew listing text.
-    Returns (raw_dict, provider_label). The output MUST subsequently pass ExtractedAttributesGate!
+    AI step in Process 2: extracts structured JSON fields from unstructured Hebrew listing text
+    AND visually compares the listing photo against the user's inspiration photo (category + style)
+    using free Gemini 3.1 Flash-Lite multimodal API.
+    Returns (raw_dict, provider_label). Output MUST pass ExtractedAttributesGate!
     """
     settings = get_settings()
     api_key = settings["GEMINI_API_KEY"]
@@ -250,31 +309,60 @@ def extract_attributes_with_gemini(
 
     model = settings["GEMINI_TEXT_MODEL"]
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+
+    insp_b64 = _load_small_jpeg_b64(inspiration_image_ref)
+    item_b64 = _load_small_jpeg_b64(item_image_ref)
+    has_vision = bool(insp_b64 and item_b64)
+
+    vision_instructions = (
+        f'חשוב מאוד: בתמונה 1 (תמונת ההשראה) עשויים להופיע כמה רהיטים בחדר. התמקד אך ורק ברהיט מסוג "{furniture_type}" בתוך תמונה 1 והתעלם מיתר הרהיטים בחדר ההשראה!\n'
+        '- "category_match": true רק אם הרהיט שבתמונה 2 (תמונת המודעה) ובתיאור הוא אכן רהיט שלם מהסוג המבוקש '
+        f'("{furniture_type}") ולא רהיט מקטגוריה אחרת (למשל שולחן כתיבה/ספרייה/שולחן אוכל אינם "שולחן סלון") ולא כיסוי/כרית/חלק שבור; אחרת false.\n'
+        '- "color_match": השווה את הצבע והגוון של הרהיט במודעה (תמונה 2) מול הרהיט המבוקש בתמונה 1. אחד בלבד: "גבוהה", "בינונית", "נמוכה".\n'
+        '- "shape_match": השווה את הצורה, המבנה והפרופורציות (עגול/מלבני/נמוך/גבוה) של הרהיט בתמונה 2 מול הרהיט המבוקש בתמונה 1. אחד בלבד: "גבוהה", "בינונית", "נמוכה".\n'
+        '- "material_style_match": השווה את החומר והסגנון העיצובי (עץ/שיש/בד/מודרני/מינימליסטי/כפרי) בין תמונה 2 לתמונה 1. אחד בלבד: "גבוהה", "בינונית", "נמוכה".\n'
+        '- "visual_style_match": סיכום ההתאמה החזותית הכוללת ("גבוהה", "בינונית", "נמוכה").\n'
+        if has_vision
+        else (
+            '- "category_match": true רק אם כותרת ותיאור המודעה מתאימים באמת לסוג המבוקש '
+            f'("{furniture_type}") ולא לקטגוריה אחרת או למודעת "מחפש/דרוש"; אחרת false.\n'
+            '- "color_match": "לא צוין"\n'
+            '- "shape_match": "לא צוין"\n'
+            '- "material_style_match": "לא צוין"\n'
+            '- "visual_style_match": "לא צוין"\n'
+        )
+    )
+
     prompt = (
-        "חלץ מתיאור מודעת רהיט יד שנייה את השדות הבאים כ-JSON תקני בלבד:\n"
+        "חלץ ממודעת רהיט יד שנייה את השדות הבאים כ-JSON תקני בלבד:\n"
         '- "item_condition": אחד מהערכים המדויקים בלבד: "כמו חדש", "טוב", "דורש תיקון", "לא צוין"\n'
         '- "size_class": אחד מהערכים המדויקים בלבד: "קטן", "בינוני", "גדול"\n'
         '- "floor_no_elevator": true או false\n'
         '- "neighborhood": שם השכונה אם מוזכר, אחרת מחרוזת ריקה\n'
-        '- "short_summary_he": סיכום קצר בעברית עד 120 תווים\n\n'
+        '- "short_summary_he": סיכום קצר בעברית עד 120 תווים\n'
+        f"{vision_instructions}\n"
         f"סוג מבוקש: {furniture_type}\n"
         f"כותרת: {title}\n"
         f"תיאור: {description}\n"
     )
+    parts: list[dict[str, Any]] = [{"text": prompt}]
+    if has_vision:
+        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": insp_b64}})
+        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": item_b64}})
+
     payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
+        "contents": [{"parts": parts}],
         "generationConfig": {
             "temperature": 0.0,
             "responseMimeType": "application/json",
         },
     }
     try:
-        resp = requests.post(url, json=payload, timeout=20)
+        resp = requests.post(url, json=payload, timeout=25)
         if resp.status_code != 200:
             return _deterministic_heuristic_extract(title, description, furniture_type), f"fallback_http_{resp.status_code}"
         data = resp.json()
         text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-        # Safely strip optional markdown code fences if a model emits them
         if text.startswith("```"):
             text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
         parsed = json.loads(text)
@@ -282,7 +370,7 @@ def extract_attributes_with_gemini(
             parsed = parsed[0]
         if not isinstance(parsed, dict):
             return _deterministic_heuristic_extract(title, description, furniture_type), "fallback_non_dict"
-        return parsed, "gemini_text"
+        return parsed, ("gemini_vision" if has_vision else "gemini_text")
     except Exception:
         return _deterministic_heuristic_extract(title, description, furniture_type), "fallback_parse_error"
 
@@ -389,6 +477,21 @@ def run_process2_enrich(
                 image_url = image_url or page_info.get("image_url", "")
                 description = description or page_info.get("description", "")
 
+        # GATE 2B: Deterministic Sold / Already Given Away Listing Gate
+        if is_listing_sold_or_inactive(m.title, description):
+            add_quarantine(
+                search_id=payload.search_id,
+                process_name="Process2_Enricher",
+                source_site=m.source_site,
+                listing_url=m.listing_url,
+                title=m.title,
+                rejection_reason="LISTING_ALREADY_GIVEN_AWAY",
+                raw_payload=m.model_dump(),
+                db_path=db_path,
+            )
+            quarantined_count += 1
+            continue
+
         # GATE 3: Image URL Reachability & Local Cache Gate
         if skip_network_fetch:
             img_ok = bool(image_url)
@@ -429,11 +532,13 @@ def run_process2_enrich(
             quarantined_count += 1
             continue
 
-        # AI STEP: Extract unstructured attributes
+        # AI STEP: Extract unstructured attributes + visual category/style check against inspiration image
         raw_attrs, provider_label = extract_attributes_with_gemini(
             title=m.title,
             description=description,
             furniture_type=furniture_type,
+            inspiration_image_ref="" if skip_network_fetch else search_row.get("inspiration_image_path", ""),
+            item_image_ref="" if skip_network_fetch else image_url,
         )
         providers_seen.add(provider_label)
 
@@ -454,7 +559,31 @@ def run_process2_enrich(
             quarantined_count += 1
             continue
 
-        # PURE DETERMINISTIC CORE (ZERO AI): Distance, Delivery Cost, Fit Score
+        # GATE 5B: Deterministic Category Relevance Gate (blocks cross-category mismatches like bookshelf-desk in coffee-table search)
+        if not validated_attrs.category_match:
+            add_quarantine(
+                search_id=payload.search_id,
+                process_name="Process2_Enricher",
+                source_site=m.source_site,
+                listing_url=m.listing_url,
+                title=m.title,
+                rejection_reason=f"CATEGORY_MISMATCH:not_{furniture_type}",
+                raw_payload=raw_attrs,
+                db_path=db_path,
+            )
+            quarantined_count += 1
+            continue
+
+        effective_style_match = (
+            validated_attrs.visual_style_match
+            if validated_attrs.visual_style_match != "לא צוין"
+            else m.style_match_level
+        )
+        eff_color = "" if validated_attrs.color_match == "לא צוין" else validated_attrs.color_match
+        eff_shape = "" if validated_attrs.shape_match == "לא צוין" else validated_attrs.shape_match
+        eff_mat = "" if validated_attrs.material_style_match == "לא צוין" else validated_attrs.material_style_match
+
+        # PURE DETERMINISTIC CORE (ZERO AI): Distance, Delivery Cost, Pure Visual Fit Score
         dist_km = haversine_km(user_city, norm_city)
         if dist_km is None:
             dist_km = 999.0
@@ -466,10 +595,11 @@ def run_process2_enrich(
         )
         total_cost = int(m.price_ils + est_delivery)
         fit_score = calculate_fit_score(
-            style_match_level=m.style_match_level,
-            distance_km=dist_km,
-            item_condition=validated_attrs.item_condition,
+            style_match_level=effective_style_match,
             has_valid_image=True,
+            color_match=eff_color,
+            shape_match=eff_shape,
+            material_style_match=eff_mat,
         )
 
         # Persist verified catalog item
@@ -480,9 +610,10 @@ def run_process2_enrich(
                     search_id, source_site, title, city, neighborhood,
                     listing_url, url_hash, image_url, description, short_summary_he,
                     item_condition, size_class, floor_no_elevator, style_match_level,
+                    color_match, shape_match, material_style_match,
                     price_ils, distance_km, estimated_delivery_ils, total_cost_ils,
                     fit_score, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     payload.search_id,
@@ -498,7 +629,10 @@ def run_process2_enrich(
                     validated_attrs.item_condition,
                     validated_attrs.size_class,
                     1 if validated_attrs.floor_no_elevator else 0,
-                    m.style_match_level,
+                    effective_style_match,
+                    eff_color,
+                    eff_shape,
+                    eff_mat,
                     m.price_ils,
                     dist_km,
                     est_delivery,

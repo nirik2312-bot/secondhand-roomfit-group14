@@ -57,6 +57,25 @@ ISRAEL_CITIES: dict[str, Tuple[float, float]] = {
     "יהוד": (32.033300, 34.883300),
     "שוהם": (31.998600, 34.945600),
     "גדרה": (31.814600, 34.779400),
+    "גן יבנה": (31.787500, 34.706100),
+    "מזכרת בתיה": (31.853600, 34.846100),
+    "קריית מלאכי": (31.729200, 34.746100),
+    "קריית עקרון": (31.863900, 34.822800),
+    "רמת השרון": (32.146100, 34.839400),
+    "גבעת שמואל": (32.078100, 34.847500),
+    "פרדס חנה": (32.471100, 34.967500),
+    "בנימינה": (32.521900, 34.945300),
+    "זכרון יעקב": (32.570800, 34.951900),
+    "יקנעם": (32.659400, 35.109700),
+    "נשר": (32.766700, 35.033300),
+    "טירת כרמל": (32.761100, 34.971900),
+    "צפת": (32.964600, 35.496000),
+    "קריית שמונה": (33.207500, 35.569700),
+    "מעלה אדומים": (31.777500, 35.297800),
+    "אריאל": (32.106500, 35.184400),
+    "כפר יונה": (32.316700, 34.933300),
+    "אבן יהודה": (32.269700, 34.887800),
+    "תל מונד": (32.250000, 34.916700),
     "בית שמש": (31.747000, 34.988100),
 }
 
@@ -81,8 +100,12 @@ def normalize_city(raw_city: str) -> Optional[str]:
     )
     if cleaned in ISRAEL_CITIES:
         return "תל אביב-יפו" if cleaned == "תל אביב" else cleaned
-    for city in ISRAEL_CITIES:
-        if city in cleaned or cleaned in city:
+    # Match longest city name first so "גן יבנה" beats "יבנה" and "תל מונד" beats shorter substrings
+    for city in sorted(ISRAEL_CITIES.keys(), key=len, reverse=True):
+        if city in cleaned:
+            return "תל אביב-יפו" if city == "תל אביב" else city
+    for city in sorted(ISRAEL_CITIES.keys(), key=len, reverse=True):
+        if len(cleaned) >= 3 and cleaned in city:
             return "תל אביב-יפו" if city == "תל אביב" else city
     return None
 
@@ -134,49 +157,61 @@ def estimate_delivery_cost_ils(
 
 
 def calculate_fit_score_breakdown(
-    style_match_level: str,
-    distance_km: float,
-    item_condition: str,
-    has_valid_image: bool,
+    style_match_level: str = "בינונית",
+    distance_km: float = 0.0,
+    item_condition: str = "לא צוין",
+    has_valid_image: bool = True,
+    color_match: str = "",
+    shape_match: str = "",
+    material_style_match: str = "",
 ) -> dict[str, int]:
-    """Deterministic DSS score breakdown (0-100) for full UI transparency."""
-    style_map = {"גבוהה": 45, "בינונית": 30, "נמוכה": 15}
-    style_pts = style_map.get(style_match_level.strip(), 25)
+    """
+    Pure Visual Deterministic DSS Score Breakdown (0-100) — ZERO distance penalty!
+    Distance and delivery cost remain separate filters & sort options so visual fit is crystal clear:
+    - Color & tone match vs inspiration photo: up to 35 pts (גבוהה=35, בינונית=20, נמוכה=5)
+    - Shape & silhouette match vs inspiration photo: up to 35 pts (גבוהה=35, בינונית=20, נמוכה=5)
+    - Material & design style match vs inspiration photo: up to 25 pts (גבוהה=25, בינונית=14, נמוכה=3)
+    - Verified real item photo: 5 pts
+    """
+    _ = (distance_km, item_condition)  # Kept in signature for compatibility; excluded from visual fit score
+    fallback_level = (style_match_level or "בינונית").strip()
+    eff_color = (color_match or fallback_level).strip()
+    eff_shape = (shape_match or fallback_level).strip()
+    eff_mat = (material_style_match or fallback_level).strip()
 
-    if distance_km <= 5:
-        dist_pts = 35
-    elif distance_km <= 15:
-        dist_pts = 30
-    elif distance_km <= 35:
-        dist_pts = 22
-    elif distance_km <= 70:
-        dist_pts = 12
-    else:
-        dist_pts = 4
+    color_map = {"גבוהה": 35, "בינונית": 20, "נמוכה": 5}
+    shape_map = {"גבוהה": 35, "בינונית": 20, "נמוכה": 5}
+    mat_map = {"גבוהה": 25, "בינונית": 14, "נמוכה": 3}
 
-    cond_map = {"כמו חדש": 15, "טוב": 12, "לא צוין": 9, "דורש תיקון": 4}
-    cond_pts = cond_map.get(item_condition, 9)
-
+    color_pts = color_map.get(eff_color, 20)
+    shape_pts = shape_map.get(eff_shape, 20)
+    material_pts = mat_map.get(eff_mat, 14)
     img_pts = 5 if has_valid_image else 0
-    total = max(0, min(100, int(style_pts + dist_pts + cond_pts + img_pts)))
+    total = max(0, min(100, int(color_pts + shape_pts + material_pts + img_pts)))
     return {
-        "style_pts": style_pts,
-        "distance_pts": dist_pts,
-        "condition_pts": cond_pts,
+        "color_pts": color_pts,
+        "shape_pts": shape_pts,
+        "material_pts": material_pts,
         "image_pts": img_pts,
         "total": total,
     }
 
 
 def calculate_fit_score(
-    style_match_level: str,
-    distance_km: float,
-    item_condition: str,
-    has_valid_image: bool,
+    style_match_level: str = "בינונית",
+    distance_km: float = 0.0,
+    item_condition: str = "לא צוין",
+    has_valid_image: bool = True,
+    color_match: str = "",
+    shape_match: str = "",
+    material_style_match: str = "",
 ) -> int:
     return calculate_fit_score_breakdown(
         style_match_level=style_match_level,
         distance_km=distance_km,
         item_condition=item_condition,
         has_valid_image=has_valid_image,
+        color_match=color_match,
+        shape_match=shape_match,
+        material_style_match=material_style_match,
     )["total"]

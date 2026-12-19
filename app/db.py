@@ -102,6 +102,9 @@ def init_db(db_path: Path | None = None) -> None:
                 size_class TEXT NOT NULL DEFAULT 'בינוני',
                 floor_no_elevator INTEGER NOT NULL DEFAULT 0,
                 style_match_level TEXT NOT NULL DEFAULT 'בינונית',
+                color_match TEXT NOT NULL DEFAULT '',
+                shape_match TEXT NOT NULL DEFAULT '',
+                material_style_match TEXT NOT NULL DEFAULT '',
                 price_ils INTEGER NOT NULL DEFAULT 0,
                 distance_km REAL NOT NULL DEFAULT 0.0,
                 estimated_delivery_ils INTEGER NOT NULL DEFAULT 0,
@@ -155,6 +158,11 @@ def init_db(db_path: Path | None = None) -> None:
             );
             """
         )
+        # Safe additive schema migration for existing SQLite/Supabase DBs
+        existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(catalog_items)").fetchall()}
+        for col_name in ("color_match", "shape_match", "material_style_match"):
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE catalog_items ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
 
 
 def log_audit(
