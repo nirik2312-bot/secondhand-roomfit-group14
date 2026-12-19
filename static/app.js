@@ -73,11 +73,11 @@ function renderSystemHealth(h) {
   const el = $("systemHealthStrip");
   if (!el) return;
   const rows = [
-    { label: "מסד נתונים", val: h.database, ok: true },
+    { label: "מסד נתונים ואחסון", val: h.database, ok: true },
     { label: "חיבור Make (תהליך 1)", val: h.make_webhook ? "מחובר (Webhook)" : "מצב סריקה מקומית", ok: h.make_webhook },
     { label: "Gemini טקסט (תהליך 2)", val: h.gemini_key_set ? h.gemini_text_model : "חסר מפתח", ok: h.gemini_key_set },
-    { label: "Gemini הדמיות (תהליך 3)", val: h.gemini_key_set ? h.gemini_image_model : "חסר מפתח", ok: h.gemini_key_set },
-    { label: "גיבוי Pollinations.ai", val: h.pollinations_key_set ? "מוגדר" : "ממתין למפתח ב-.env", ok: h.pollinations_key_set },
+    { label: "הדמיות Cloudflare AI (ראשי)", val: h.cloudflare_configured ? h.cloudflare_image_model : "חסר Account/Token", ok: h.cloudflare_configured },
+    { label: "גיבוי אוטומטי (תהליך 3)", val: h.cloudflare_configured ? h.cloudflare_fallback_model : "ממתין ל-Cloudflare", ok: h.cloudflare_configured },
     { label: "התראות מייל (SMTP)", val: h.smtp_configured ? "פעיל" : "אופציונלי (לא הוגדר)", ok: h.smtp_configured },
   ];
   el.innerHTML = rows
