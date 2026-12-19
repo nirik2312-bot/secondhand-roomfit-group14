@@ -3,511 +3,484 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>SecondHand RoomFit – סטודיו לאיתור רהיטי יד שנייה והדמיה בחלל</title>
+  <title>RoomFit – רהיטי יד שנייה בחלל האמיתי שלך</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Frank+Ruhl+Libre:wght@400;500;700&family=Heebo:wght@300;400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Heebo:wght@300;400;500;600;700&family=Rubik:wght@300;400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-  <!-- Subtle ambient grain overlay -->
-  <div class="grain-overlay" aria-hidden="true"></div>
-
   <!-- Dynamic Quota Alert Banner (shown automatically when remaining <= 100) -->
   <div id="quotaAlertBanner" class="quota-banner hidden" role="alert">
-    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
-      <line x1="12" y1="9" x2="12" y2="13"/>
-      <line x1="12" y1="17" x2="12.01" y2="17"/>
+    <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="10"/>
+      <line x1="12" y1="8" x2="12" y2="12"/>
+      <line x1="12" y1="16" x2="12.01" y2="16"/>
     </svg>
     <span id="quotaAlertText"></span>
   </div>
 
-  <!-- Editorial Top Navigation -->
-  <header class="topbar">
-    <div class="container topbar-inner">
-      <a class="brand" href="#" onclick="switchTab('search'); return false;">
-        <div class="brand-mark" aria-hidden="true">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M4 11V7.5A2.5 2.5 0 0 1 6.5 5h11A2.5 2.5 0 0 1 20 7.5V11"/>
-            <path d="M2.5 11.5h19a.5.5 0 0 1 .5.5v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-4a.5.5 0 0 1 .5-.5z"/>
-            <line x1="5" y1="18" x2="5" y2="20.5"/>
-            <line x1="19" y1="18" x2="19" y2="20.5"/>
-          </svg>
-        </div>
-        <div class="brand-text">
-          <h1>SecondHand <span>RoomFit</span></h1>
-          <p class="brand-sub">אוצרות רהיטי יד שנייה והדמיה אדריכלית בחלל האמיתי</p>
-        </div>
+  <!-- Translucent Warm-Linen Global Navigation -->
+  <header class="topbar" id="topbar">
+    <div class="nav-container">
+      <a class="brand" href="#" onclick="switchTab('search'); return false;" aria-label="דף הבית RoomFit">
+        <svg class="brand-glyph" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 11V7.5A2.5 2.5 0 0 1 6.5 5h11A2.5 2.5 0 0 1 20 7.5V11"/>
+          <path d="M2.5 11.5h19a.5.5 0 0 1 .5.5v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-4a.5.5 0 0 1 .5-.5z"/>
+          <line x1="5" y1="18" x2="5" y2="20.5"/>
+          <line x1="19" y1="18" x2="19" y2="20.5"/>
+        </svg>
+        <span class="brand-wordmark">RoomFit</span>
       </a>
 
-      <nav class="tabs-wrap" role="tablist" aria-label="ניווט ראשי">
-        <div class="tabs" id="mainTabs">
-          <div class="tab-indicator" id="tabIndicator" aria-hidden="true"></div>
-          <button class="tab-btn active" data-tab="search" role="tab" aria-selected="true">
-            <span class="tab-index">01</span>
-            <span>חיפוש חדש</span>
-          </button>
-          <button class="tab-btn" data-tab="catalog" role="tab" aria-selected="false">
-            <span class="tab-index">02</span>
-            <span>גלריה והדמיות</span>
-            <span class="tab-count" id="catalogCountBadge">0</span>
-          </button>
-          <button class="tab-btn" data-tab="audit" role="tab" aria-selected="false">
-            <span class="tab-index">03</span>
-            <span>בקרת איכות ולוג</span>
-            <span class="tab-count tab-count-warn" id="quarantineCountBadge">0</span>
-          </button>
-        </div>
+      <nav class="nav-links" id="mainTabs" role="tablist" aria-label="ניווט ראשי">
+        <div class="nav-underline" id="tabIndicator" aria-hidden="true"></div>
+        <button class="tab-btn active" data-tab="search" role="tab" aria-selected="true">
+          חיפוש חדש
+        </button>
+        <button class="tab-btn" data-tab="catalog" role="tab" aria-selected="false">
+          <span>גלריה והדמיות</span>
+          <span class="nav-badge" id="catalogCountBadge">0</span>
+        </button>
+        <button class="tab-btn" data-tab="audit" role="tab" aria-selected="false">
+          <span>בקרת איכות ולוג</span>
+          <span class="nav-badge nav-badge-warn" id="quarantineCountBadge">0</span>
+        </button>
       </nav>
 
-      <div class="topbar-right">
-        <div class="quota-pill" id="quotaPill" title="מעקב מכסת הדמיות חודשית (התראה אוטומטית מתחת ל-100 תמונות)">
+      <div class="nav-meta">
+        <div class="quota-pill" id="quotaPill" title="מעקב מכסת הדמיות חודשית (התראה אוטומטית ב-100 תמונות נותרות)">
           <span class="dot-indicator" id="quotaDot"></span>
-          <span class="pill-label">מכסת הדמיות</span>
-          <strong class="mono" id="quotaPillValue" dir="ltr">-- / --</strong>
+          <span class="pill-label">הדמיות</span>
+          <strong class="num" id="quotaPillValue" dir="ltr">-- / --</strong>
         </div>
       </div>
     </div>
   </header>
 
-  <main class="container main-content">
-    <!-- =========================================================
-         VIEW 1: EDITORIAL STUDIO SEARCH & ACTIVE WATCHLIST
-         ========================================================= -->
+  <main class="main-stage">
+    <!-- =====================================================================
+         VIEW 1: CINEMATIC WARM HOME HERO + EDITORIAL STORY + STUDIO FORM
+         ===================================================================== -->
     <section id="tab-search" class="tab-panel active">
-      <!-- Architectural Editorial Hero -->
-      <div class="editorial-hero">
-        <div class="hero-grid-lines" aria-hidden="true"></div>
-        <div class="hero-content">
-          <div class="hero-eyebrow">
-            <span class="eyebrow-dot"></span>
-            <span>קבוצה 14 – מערכת מידע משולבת לחיפוש והדמיית פנים</span>
-          </div>
-          <h2 class="hero-title">למצוא רהיט יד שנייה מדויק.<br>לראות אותו <em>בחדר שלך</em> לפני שנוסעים.</h2>
-          <p class="hero-lead">
-            צינור אוטומטי בן שלושה תהליכים המשלב סריקת מודעות חיה מ<strong>אגורה</strong> ומ<strong>למסירה</strong>,
-            שער אימות דטרמיניסטי עם ניקוד התאמה ומרחק הובלה, והדמיה ריאליסטית בחלל הבית עם שמירת Cache חכמה.
-          </p>
+      <!-- Band 1: Full-Bleed Sunlit Living Room Photograph Hero -->
+      <div class="cinema-hero">
+        <div class="hero-media" id="heroParallax">
+          <img src="/static/assets/hero-living.jpg" alt="סלון חמים ומואר עם ספה, שולחן עץ אלון וכד קרמיקה" class="hero-photo">
+          <div class="hero-veil" aria-hidden="true"></div>
         </div>
 
-        <div class="hero-architecture">
-          <div class="arch-step">
-            <span class="arch-num mono">01</span>
-            <div class="arch-body">
-              <strong>סריקה ומעקב יומי</strong>
-              <span>אגורה ולמסירה בזמן אמת וב-20:00</span>
+        <div class="wrap hero-inner">
+          <div class="hero-copy reveal in-view">
+            <p class="hero-kicker">אוצרות רהיטי יד שנייה · הדמיה בחלל הבית</p>
+            <h1 class="hero-headline">
+              בית שמרגיש נכון.<br>
+              <span>עוד לפני שהרהיט מגיע.</span>
+            </h1>
+            <p class="hero-sub">
+              חיפוש אוטומטי באגורה ולמסירה, חישוב מרחק והובלה מדויק, והדמיה ריאליסטית של כל פריט בתוך החדר האמיתי שלך.
+            </p>
+            <div class="hero-actions">
+              <a href="#studioFormSection" class="btn btn-walnut btn-lg" onclick="scrollToStudio(event)">
+                להתחיל חיפוש חדש
+              </a>
+              <button type="button" class="btn-editorial-link" onclick="switchTab('catalog')">
+                <span>לגלריית הרהיטים</span>
+                <svg class="icon-xs chevron-rtl" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="15 18 9 12 15 6"/>
+                </svg>
+              </button>
             </div>
           </div>
-          <div class="arch-divider"></div>
-          <div class="arch-step">
-            <span class="arch-num mono">02</span>
-            <div class="arch-body">
-              <strong>אימות קשיח וניקוד DSS</strong>
-              <span>חילוץ AI, שער Pydantic, מרחק והובלה</span>
+        </div>
+
+        <a href="#storyBand" class="scroll-cue" onclick="scrollToEl(event, 'storyBand')" aria-label="גלילה למטה">
+          <span class="scroll-line"></span>
+        </a>
+      </div>
+
+      <!-- Band 2: Warm Linen Editorial Storytelling Split -->
+      <div class="band band-linen" id="storyBand">
+        <div class="wrap">
+          <div class="editorial-split">
+            <div class="editorial-copy reveal">
+              <h2 class="editorial-title">שלושה שלבים שקטים.<br><span>פריט אחד שמתאים לחלל שלך.</span></h2>
+              <p class="editorial-lead">
+                במקום לרענן לוחות יד שנייה כל ערב ולנחש איך ספה או כורסה ישבו בסלון – הצינור האוטומטי עושה את העבודה מאחורי הקלעים ומשאיר לכם רק לבחור.
+              </p>
+
+              <div class="story-steps">
+                <div class="story-step">
+                  <span class="story-num num">01</span>
+                  <div>
+                    <h3>איתור חי ומעקב כל ערב</h3>
+                    <p>סריקה מיידית ותזמון יומי ב-20:00 של מודעות מאגורה ומלמסירה, עם התאמת סגנון לתמונת ההשראה שהעליתם.</p>
+                  </div>
+                </div>
+
+                <div class="story-step">
+                  <span class="story-num num">02</span>
+                  <div>
+                    <h3>אימות קשיח, מרחק והובלה</h3>
+                    <p>סינון אוטומטי של כפילויות ודומיינים זרים, חילוץ מצב וגודל הפריט, חישוב מרחק Haversine ועלות הובלה משוערת.</p>
+                  </div>
+                </div>
+
+                <div class="story-step">
+                  <span class="story-num num">03</span>
+                  <div>
+                    <h3>הדמיה אמיתית בתוך הבית</h3>
+                    <p>בלחיצה אחת הרהיט משתלב בתוך צילום החדר שלכם עם תאורה וצל טבעיים, השוואת לפני/אחרי ושמירה מיידית ב-Cache.</p>
+                  </div>
+                </div>
+              </div>
             </div>
-          </div>
-          <div class="arch-divider"></div>
-          <div class="arch-step">
-            <span class="arch-num mono">03</span>
-            <div class="arch-body">
-              <strong>הדמיה בחלל האמיתי</strong>
-              <span>Cloudflare FLUX.2 עם Cache אטומי</span>
+
+            <div class="editorial-frame reveal">
+              <div class="art-photo-wrap">
+                <img src="/static/assets/editorial-corner.jpg" alt="פינת ישיבה חמה עם כורסת עץ אגוז ושולחן טרוורטין" loading="lazy">
+              </div>
+              <div class="art-caption">
+                <span>איזון בין חומר, אור ופרופורציה</span>
+                <span>אגורה · למסירה · הדמיה בחלל</span>
+              </div>
             </div>
           </div>
         </div>
       </div>
 
-      <!-- Studio Form Card -->
-      <div class="card studio-form-card">
-        <div class="section-head">
-          <div>
-            <span class="section-kicker mono">STEP 01 – BRIEF</span>
-            <h3 class="section-title">הגדרת חיפוש רהיט חדש</h3>
-            <p class="muted">ממלאים פעם אחת – המערכת מפעילה סריקה מיידית וממשיכה לעקוב אוטומטית כל ערב ב-20:00 עד שתמצאו.</p>
+      <!-- Band 3: Soft Clay Plaster Studio Form -->
+      <div class="band band-clay" id="studioFormSection">
+        <div class="wrap">
+          <div class="section-intro centered reveal">
+            <h2 class="section-headline">הגדירו את הרהיט לבית שלכם.</h2>
+            <p class="section-sub">ממלאים פעם אחת – המערכת מפעילה את הצינור מיד וממשיכה לחפש עבורכם בכל ערב.</p>
+          </div>
+
+          <div class="surface-sheet studio-sheet reveal">
+            <form id="searchForm" class="search-form">
+              <div class="form-grid">
+                <div class="field">
+                  <label for="furnitureType">איזה רהיט מחפשים?</label>
+                  <select id="furnitureType" name="furniture_type" required></select>
+                </div>
+
+                <div class="field">
+                  <label for="userCity">עיר יעד</label>
+                  <select id="userCity" name="city" required></select>
+                </div>
+
+                <div class="field">
+                  <label for="maxCost">תקציב הובלה (ש"ח)</label>
+                  <input type="number" id="maxCost" name="max_cost_ils" value="450" min="0" max="5000" step="50">
+                </div>
+
+                <div class="field">
+                  <label for="userEmail">מייל להתראה יומית (אופציונלי)</label>
+                  <input type="email" id="userEmail" name="user_email" placeholder="example@post.bgu.ac.il" dir="ltr">
+                </div>
+              </div>
+
+              <div class="upload-grid">
+                <label class="dropzone" for="inspirationImage" id="inspDropzone">
+                  <input type="file" id="inspirationImage" name="inspiration_image" accept="image/*" required class="sr-only">
+                  <div class="dropzone-top">
+                    <span class="dropzone-title">תמונת השראה לסגנון</span>
+                    <span class="dropzone-hint">JPG, PNG או WebP</span>
+                  </div>
+                  <div class="preview-wrap" id="inspPreviewWrap">
+                    <div class="preview-empty">
+                      <div class="upload-circle">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <rect x="3" y="3" width="18" height="18" rx="3"/>
+                          <circle cx="8.5" cy="8.5" r="1.5"/>
+                          <path d="m21 15-5-5L5 21"/>
+                        </svg>
+                      </div>
+                      <strong>העלו תמונת השראה</strong>
+                      <span>גררו לכאן או לחצו לבחירה מהמכשיר</span>
+                    </div>
+                  </div>
+                </label>
+
+                <label class="dropzone" for="roomImage" id="roomDropzone">
+                  <input type="file" id="roomImage" name="room_image" accept="image/*" required class="sr-only">
+                  <div class="dropzone-top">
+                    <span class="dropzone-title">צילום החדר האמיתי בבית</span>
+                    <span class="dropzone-hint">ישמש להפקת ההדמיות</span>
+                  </div>
+                  <div class="preview-wrap" id="roomPreviewWrap">
+                    <div class="preview-empty">
+                      <div class="upload-circle">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M3 10.5 12 3l9 7.5"/>
+                          <path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/>
+                          <path d="M9 21v-6h6v6"/>
+                        </svg>
+                      </div>
+                      <strong>העלו צילום של החלל</strong>
+                      <span>צלמו את הפינה שבה הרהיט יוצב</span>
+                    </div>
+                  </div>
+                </label>
+              </div>
+
+              <!-- Live Pipeline Progress Track -->
+              <div id="pipelineProgress" class="pipeline-progress hidden" aria-live="polite">
+                <div class="prog-step" id="progStep1"><span class="prog-dot"></span><span>סריקת אגורה ולמסירה</span></div>
+                <div class="prog-step" id="progStep2"><span class="prog-dot"></span><span>שליפת תמונות וחילוץ AI</span></div>
+                <div class="prog-step" id="progStep3"><span class="prog-dot"></span><span>שער אימות וניקוד</span></div>
+                <div class="prog-step" id="progStep4"><span class="prog-dot"></span><span>עדכון הגלריה</span></div>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" id="submitSearchBtn" class="btn btn-terracotta btn-lg">
+                  <span>הפעל חיפוש וצינור אוטומטי</span>
+                </button>
+                <span id="searchStatusMsg" class="status-msg"></span>
+              </div>
+            </form>
           </div>
         </div>
-
-        <form id="searchForm" class="search-form">
-          <div class="form-grid">
-            <div class="field">
-              <label for="furnitureType">קטגוריית רהיט *</label>
-              <div class="select-wrap">
-                <select id="furnitureType" name="furniture_type" required></select>
-              </div>
-            </div>
-
-            <div class="field">
-              <label for="userCity">עיר יעד בארץ *</label>
-              <div class="select-wrap">
-                <select id="userCity" name="city" required></select>
-              </div>
-            </div>
-
-            <div class="field">
-              <label for="maxCost">תקציב הובלה משוער (ש"ח)</label>
-              <input type="number" id="maxCost" name="max_cost_ils" value="450" min="0" max="5000" step="50">
-            </div>
-
-            <div class="field">
-              <label for="userEmail">מייל להתראה יומית (אופציונלי)</label>
-              <input type="email" id="userEmail" name="user_email" placeholder="example@post.bgu.ac.il" dir="ltr">
-            </div>
-          </div>
-
-          <div class="upload-grid">
-            <label class="dropzone" for="inspirationImage" id="inspDropzone">
-              <input type="file" id="inspirationImage" name="inspiration_image" accept="image/*" required class="sr-only">
-              <div class="dropzone-head">
-                <span class="dropzone-num mono">A</span>
-                <div>
-                  <div class="dropzone-title">תמונת השראה לסגנון הרצוי *</div>
-                  <div class="dropzone-hint">גררו תמונה לכאן או לחצו לבחירה (JPG / PNG / WebP)</div>
-                </div>
-              </div>
-              <div class="preview-wrap" id="inspPreviewWrap">
-                <div class="preview-empty">
-                  <svg class="upload-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <rect x="3" y="3" width="18" height="18" rx="2"/>
-                    <circle cx="8.5" cy="8.5" r="1.5"/>
-                    <path d="m21 15-5-5L5 21"/>
-                  </svg>
-                  <span>העלו רפרנס סגנוני לרהיט המבוקש</span>
-                </div>
-              </div>
-            </label>
-
-            <label class="dropzone" for="roomImage" id="roomDropzone">
-              <input type="file" id="roomImage" name="room_image" accept="image/*" required class="sr-only">
-              <div class="dropzone-head">
-                <span class="dropzone-num mono">B</span>
-                <div>
-                  <div class="dropzone-title">צילום החלל האמיתי בבית *</div>
-                  <div class="dropzone-hint">החדר שבו המערכת תציב את הרהיטים בהדמיה</div>
-                </div>
-              </div>
-              <div class="preview-wrap" id="roomPreviewWrap">
-                <div class="preview-empty">
-                  <svg class="upload-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M3 10.5 12 3l9 7.5"/>
-                    <path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/>
-                    <path d="M9 21v-6h6v6"/>
-                  </svg>
-                  <span>העלו צילום ברור של החלל הפנוי בחדר</span>
-                </div>
-              </div>
-            </label>
-          </div>
-
-          <!-- Live Pipeline Progress Bar -->
-          <div id="pipelineProgress" class="pipeline-progress hidden" aria-live="polite">
-            <div class="prog-step" id="progStep1">
-              <span class="prog-dot"></span>
-              <span>סריקת אגורה ולמסירה</span>
-            </div>
-            <div class="prog-step" id="progStep2">
-              <span class="prog-dot"></span>
-              <span>שליפת תמונות וחילוץ AI</span>
-            </div>
-            <div class="prog-step" id="progStep3">
-              <span class="prog-dot"></span>
-              <span>שער אימות וניקוד DSS</span>
-            </div>
-            <div class="prog-step" id="progStep4">
-              <span class="prog-dot"></span>
-              <span>עדכון הגלריה</span>
-            </div>
-          </div>
-
-          <div class="form-actions">
-            <button type="submit" id="submitSearchBtn" class="btn btn-primary btn-lg">
-              <span>הפעל חיפוש וצינור אוטומטי</span>
-              <svg class="icon-sm btn-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <line x1="19" y1="12" x2="5" y2="12"/>
-                <polyline points="12 19 5 12 12 5"/>
-              </svg>
-            </button>
-            <span id="searchStatusMsg" class="status-msg"></span>
-          </div>
-        </form>
       </div>
 
-      <!-- Active / Recent Searches Watchlist -->
-      <div class="card watchlist-card">
-        <div class="section-head row-between">
-          <div>
-            <span class="section-kicker mono">WATCHLIST – DAILY 20:00</span>
-            <h3 class="section-title">בקשות חיפוש ומעקב יומי פעיל</h3>
-            <p class="muted">כל בקשה פעילה נבדקת מדי ערב עד שתסמנו "מצאתי – עצור מעקב".</p>
+      <!-- Band 4: Minimalist Active Watchlist -->
+      <div class="band band-linen">
+        <div class="wrap">
+          <div class="section-row reveal">
+            <div>
+              <h2 class="section-headline-sm">מעקב יומי פעיל</h2>
+              <p class="section-sub-sm">כל בקשה פעילה נבדקת אוטומטית כל ערב ב-20:00 עד שתסמנו שמצאתם.</p>
+            </div>
+            <button class="btn btn-soft btn-sm" id="refreshSearchesBtn">רענן רשימה</button>
           </div>
-          <button class="btn btn-outline btn-sm" id="refreshSearchesBtn">
-            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polyline points="23 4 23 10 17 10"/>
-              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
-            </svg>
-            <span>רענן רשימה</span>
-          </button>
+          <div id="searchesList" class="searches-list reveal"></div>
         </div>
-        <div id="searchesList" class="searches-list"></div>
       </div>
     </section>
 
-    <!-- =========================================================
-         VIEW 2: CURATED CATALOG GALLERY & ON-DEMAND ROOM STAGING
-         ========================================================= -->
+    <!-- =====================================================================
+         VIEW 2: WARM LOOKBOOK GALLERY & ON-DEMAND ROOM STAGING
+         ===================================================================== -->
     <section id="tab-catalog" class="tab-panel">
-      <div class="view-intro row-between">
-        <div>
-          <span class="section-kicker mono">STEP 02 – CURATED MATCHES</span>
-          <h2 class="view-title">גלריית התוצאות והדמיות בחלל</h2>
-          <p class="muted">סננו לפי מרחק, עלות הובלה וציון התאמה – והפיקו בלחיצה הדמיה ריאליסטית של כל רהיט בחדר שלכם.</p>
-        </div>
-        <div class="filter-actions">
-          <button id="resetFiltersBtn" class="btn btn-ghost btn-sm">איפוס סינון</button>
-          <button id="exportCsvBtn" class="btn btn-outline btn-sm">
-            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-              <polyline points="7 10 12 15 17 10"/>
-              <line x1="12" y1="15" x2="12" y2="3"/>
-            </svg>
-            <span>ייצוא CSV לאקסל</span>
-          </button>
-          <button id="refreshCatalogBtn" class="btn btn-outline btn-sm">
-            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polyline points="23 4 23 10 17 10"/>
-              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
-            </svg>
-            <span>רענן</span>
-          </button>
-        </div>
-      </div>
-
-      <div class="card filter-bar">
-        <div class="filter-controls">
-          <div class="field-inline">
-            <label for="filterSearchId">בקשת חיפוש</label>
-            <div class="select-wrap">
-              <select id="filterSearchId">
-                <option value="">כל הבקשות</option>
-              </select>
+      <div class="band band-linen view-top-band">
+        <div class="wrap">
+          <div class="section-row catalog-header reveal">
+            <div>
+              <h2 class="section-headline">גלריית הפריטים שלך.</h2>
+              <p class="section-sub-sm">מודעות מאומתות עם מרחק והובלה משוערת – לחצו להדמיה בתוך החלל האמיתי בבית.</p>
+            </div>
+            <div class="filter-actions">
+              <button id="resetFiltersBtn" class="btn btn-ghost btn-sm">איפוס סינון</button>
+              <button id="exportCsvBtn" class="btn btn-soft btn-sm">ייצוא CSV</button>
+              <button id="refreshCatalogBtn" class="btn btn-soft btn-sm">רענן</button>
             </div>
           </div>
 
-          <div class="field-inline">
-            <label for="filterSite">מקור המודעה</label>
-            <div class="select-wrap">
-              <select id="filterSite">
-                <option value="הכול">הכול (אגורה + למסירה)</option>
-                <option value="אגורה">אגורה</option>
-                <option value="למסירה">למסירה</option>
-              </select>
+          <div class="surface-sheet filter-sheet reveal">
+            <div class="filter-controls">
+              <div class="field-inline">
+                <label for="filterSearchId">בקשת חיפוש</label>
+                <select id="filterSearchId">
+                  <option value="">כל הבקשות</option>
+                </select>
+              </div>
+
+              <div class="field-inline">
+                <label for="filterSite">מקור</label>
+                <select id="filterSite">
+                  <option value="הכול">הכול (אגורה + למסירה)</option>
+                  <option value="אגורה">אגורה</option>
+                  <option value="למסירה">למסירה</option>
+                </select>
+              </div>
+
+              <div class="field-inline range-field">
+                <label for="filterMaxDistance">
+                  <span>מרחק מקסימלי</span>
+                  <strong class="num" id="distValLabel">150 ק"מ</strong>
+                </label>
+                <input type="range" id="filterMaxDistance" min="5" max="250" value="150" step="5">
+              </div>
+
+              <div class="field-inline range-field">
+                <label for="filterMaxCost">
+                  <span>הובלה עד</span>
+                  <strong class="num" id="costValLabel">1,000 ש"ח</strong>
+                </label>
+                <input type="range" id="filterMaxCost" min="0" max="1000" value="1000" step="50">
+              </div>
+
+              <div class="field-inline">
+                <label for="sortBy">מיון לפי</label>
+                <select id="sortBy">
+                  <option value="fit_score">מידת התאמה</option>
+                  <option value="distance_km">קרבה גאוגרפית</option>
+                  <option value="total_cost_ils">עלות הובלה</option>
+                </select>
+              </div>
             </div>
           </div>
 
-          <div class="field-inline range-field">
-            <label for="filterMaxDistance">
-              <span>מרחק מקסימלי</span>
-              <strong class="mono" id="distValLabel">150 ק"מ</strong>
-            </label>
-            <input type="range" id="filterMaxDistance" min="5" max="250" value="150" step="5">
-          </div>
-
-          <div class="field-inline range-field">
-            <label for="filterMaxCost">
-              <span>עלות הובלה עד</span>
-              <strong class="mono" id="costValLabel">1,000 ש"ח</strong>
-            </label>
-            <input type="range" id="filterMaxCost" min="0" max="1000" value="1000" step="50">
-          </div>
-
-          <div class="field-inline">
-            <label for="sortBy">מיון תוצאות</label>
-            <div class="select-wrap">
-              <select id="sortBy">
-                <option value="fit_score">ציון התאמה (גבוה לנמוך)</option>
-                <option value="distance_km">קרבה גאוגרפית (קרוב לרחוק)</option>
-                <option value="total_cost_ils">עלות הובלה (נמוך לגבוה)</option>
-              </select>
-            </div>
-          </div>
+          <div id="catalogGrid" class="catalog-grid"></div>
         </div>
       </div>
-
-      <div id="catalogGrid" class="catalog-grid"></div>
     </section>
 
-    <!-- =========================================================
-         VIEW 3: AUDIT LOG, SYSTEM HEALTH, QUOTA GUARD & QUARANTINE
-         ========================================================= -->
+    <!-- =====================================================================
+         VIEW 3: WARM MINIMALIST QUALITY & AUDIT STUDIO
+         ===================================================================== -->
     <section id="tab-audit" class="tab-panel">
-      <div class="view-intro row-between">
-        <div>
-          <span class="section-kicker mono">STEP 03 – OBSERVABILITY &amp; GOVERNANCE</span>
-          <h2 class="view-title">בקרת איכות, לוג ריצות ושערי אימות</h2>
-          <p class="muted">שקיפות מלאה של רכיבי המערכת, הניסיונות החוזרים (Exponential Backoff), פגיעות Cache ותור החריגים.</p>
-        </div>
-        <button id="refreshAuditBtn" class="btn btn-outline btn-sm">
-          <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <polyline points="23 4 23 10 17 10"/>
-            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
-          </svg>
-          <span>רענן נתונים</span>
-        </button>
-      </div>
-
-      <div class="kpi-row">
-        <div class="kpi-card">
-          <div class="kpi-label">הדמיות שהופקו החודש</div>
-          <div class="kpi-value mono" id="kpiGeminiUsed">0</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">נותרו במכסה (התראה ב-100)</div>
-          <div class="kpi-value mono" id="kpiRemaining">290</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">נחסכו בזכות Cache (0 ש"ח)</div>
-          <div class="kpi-value kpi-ok mono" id="kpiCacheHits">0</div>
-        </div>
-        <div class="kpi-card">
-          <div class="kpi-label">נחסמו בשער Quarantine</div>
-          <div class="kpi-value kpi-warn mono" id="kpiQuarantined">0</div>
-        </div>
-      </div>
-
-      <div class="card health-card">
-        <div class="section-head">
-          <div>
-            <span class="section-kicker mono">LIVE INTEGRATIONS</span>
-            <h3 class="section-title">סטטוס רכיבי המערכת והאינטגרציות</h3>
+      <div class="band band-linen view-top-band">
+        <div class="wrap">
+          <div class="section-row catalog-header reveal">
+            <div>
+              <h2 class="section-headline">בקרת איכות ולוג.</h2>
+              <p class="section-sub-sm">ניטור חי של רכיבי הצינור, חיסכון ה-Cache, שערי האימות ותור החריגים.</p>
+            </div>
+            <button id="refreshAuditBtn" class="btn btn-soft btn-sm">רענן נתונים</button>
           </div>
-        </div>
-        <div id="systemHealthStrip" class="health-grid"></div>
-      </div>
 
-      <div class="card">
-        <div class="section-head">
-          <div>
-            <span class="section-kicker mono">PIPELINE AUDIT LOG</span>
-            <h3 class="section-title">לוג ריצות הצינור</h3>
-            <p class="muted">תיעוד חתום בזמן ישראל (Asia/Jerusalem) של כל שלבי הצינור, ניסיונות חוזרים ופגיעות Cache.</p>
+          <div class="kpi-row reveal">
+            <div class="kpi-card">
+              <div class="kpi-label">הדמיות החודש</div>
+              <div class="kpi-value num" id="kpiGeminiUsed">0</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">נותרו במכסה (התראה ב-100)</div>
+              <div class="kpi-value num" id="kpiRemaining">290</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">נחסכו בזכות Cache</div>
+              <div class="kpi-value kpi-ok num" id="kpiCacheHits">0</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">נחסמו בשער Quarantine</div>
+              <div class="kpi-value kpi-warn num" id="kpiQuarantined">0</div>
+            </div>
           </div>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>מועד</th>
-                <th>מזהה ריצה</th>
-                <th>תהליך</th>
-                <th>טריגר</th>
-                <th>סטטוס</th>
-                <th>ספק / Cache</th>
-                <th>ניסיונות</th>
-                <th>קלט / אושר / נחסם</th>
-                <th>זמן (ms)</th>
-                <th>פירוט</th>
-              </tr>
-            </thead>
-            <tbody id="auditLogBody"></tbody>
-          </table>
-        </div>
-      </div>
 
-      <div class="card">
-        <div class="section-head">
-          <div>
-            <span class="section-kicker mono">QUARANTINE GATE</span>
-            <h3 class="section-title">תור חריגים שנחסמו בשער הדטרמיניסטי</h3>
-            <p class="muted">מודעות מדומיין זר, כפילויות SHA-256, תמונות לוגו/שבורות או פלט AI לא תקני שנעצרו לפני כניסה לקטלוג.</p>
+          <div class="surface-sheet audit-sheet reveal">
+            <div class="sheet-head">
+              <h3>רכיבים ואינטגרציות</h3>
+            </div>
+            <div id="systemHealthStrip" class="health-grid"></div>
           </div>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>מועד</th>
-                <th>תהליך</th>
-                <th>אתר</th>
-                <th>כותרת</th>
-                <th>סיבת דחייה (שער דטרמיניסטי)</th>
-                <th>קישור</th>
-              </tr>
-            </thead>
-            <tbody id="quarantineBody"></tbody>
-          </table>
-        </div>
-      </div>
 
-      <div class="card">
-        <div class="section-head">
-          <div>
-            <span class="section-kicker mono">SYSTEM ARCHITECTURE</span>
-            <h3 class="section-title">חלוקת תפקידים – AI בקצוות מול ליבה דטרמיניסטית</h3>
-            <p class="muted">התאמה מלאה לעקרונות הקורס: TPS, ETL, שער אימות (Data Validation), Quarantine, DSS, Idempotency ו-Fault Tolerance.</p>
+          <div class="surface-sheet audit-sheet reveal">
+            <div class="sheet-head">
+              <h3>לוג ריצות הצינור</h3>
+              <p class="section-sub-sm">תיעוד חתום בשעון ישראל של כל הרצה, ניסיונות חוזרים ופגיעות Cache.</p>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>מועד</th>
+                    <th>מזהה ריצה</th>
+                    <th>תהליך</th>
+                    <th>טריגר</th>
+                    <th>סטטוס</th>
+                    <th>ספק / Cache</th>
+                    <th>ניסיונות</th>
+                    <th>קלט / אושר / נחסם</th>
+                    <th>זמן (ms)</th>
+                    <th>פירוט</th>
+                  </tr>
+                </thead>
+                <tbody id="auditLogBody"></tbody>
+              </table>
+            </div>
           </div>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>תהליך</th>
-                <th>תפקיד ה-AI (בקצוות בלבד)</th>
-                <th>הליבה הדטרמיניסטית (קוד קשיח)</th>
-                <th>שער בדיקה אחרי המודל</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>תהליך 1 (Make – מחלק א')</strong></td>
-                <td>זיהוי סגנון מתמונת השראה והתאמה מורפולוגית</td>
-                <td>טריגר Webhook + תזמון יומי ב-20:00, שליפת HTML ומניעת כפילויות</td>
-                <td>אימות JSON סגור ואימות דומיין אגורה/למסירה בלבד</td>
-              </tr>
-              <tr>
-                <td><strong>תהליך 2 (Python ETL + DSS)</strong></td>
-                <td>חילוץ מצב, גודל וקומה מתיאור חופשי (Gemini 3.1 Flash-Lite)</td>
-                <td>שליפת תמונת המודעה, מרחק Haversine, עלות הובלה, ציון 0–100 ומייל</td>
-                <td>שער Pydantic (Enum סגור) + Pillow לתמונה + SHA-256 + Quarantine</td>
-              </tr>
-              <tr>
-                <td><strong>תהליך 3 (Room Staging)</strong></td>
-                <td>הצבת הרהיט בחדר (Cloudflare FLUX.2 Klein 4B עם 3 ניסיונות -> גיבוי 9B)</td>
-                <td>Cache קשיח (Idempotency), שמירה אטומית ומעקב מכסה (התראה ב-100)</td>
-                <td>שער Pillow (תקינות, ממדים >= 256px, מניעת תמונה ריקה) + Quarantine</td>
-              </tr>
-            </tbody>
-          </table>
+
+          <div class="surface-sheet audit-sheet reveal">
+            <div class="sheet-head">
+              <h3>תור חריגים (Quarantine)</h3>
+              <p class="section-sub-sm">מודעות מדומיין זר, כפילויות SHA-256 או פלט לא תקני שנחסמו לפני הגלריה.</p>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>מועד</th>
+                    <th>תהליך</th>
+                    <th>אתר</th>
+                    <th>כותרת</th>
+                    <th>סיבת דחייה</th>
+                    <th>קישור</th>
+                  </tr>
+                </thead>
+                <tbody id="quarantineBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="surface-sheet audit-sheet reveal">
+            <div class="sheet-head">
+              <h3>ארכיטקטורה וחלוקת AI מול ליבה דטרמיניסטית</h3>
+              <p class="section-sub-sm">AI בקצוות בלבד, חישובים קשיחים בליבה ושערי אימות אחרי כל מודל.</p>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>תהליך</th>
+                    <th>תפקיד ה-AI</th>
+                    <th>הליבה הדטרמיניסטית</th>
+                    <th>שער אימות אחרי המודל</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>תהליך 1 (Make – חלק א')</strong></td>
+                    <td>זיהוי סגנון מתמונת השראה והתאמה מורפולוגית</td>
+                    <td>Webhook מיידי + תזמון יומי ב-20:00, שליפת HTML ומניעת כפילויות</td>
+                    <td>JSON סגור ודומיין מאושר (אגורה / למסירה)</td>
+                  </tr>
+                  <tr>
+                    <td><strong>תהליך 2 (Python ETL + DSS)</strong></td>
+                    <td>חילוץ מצב, גודל וקומה מתיאור חופשי (Gemini 3.1 Flash-Lite)</td>
+                    <td>שליפת תמונה, מרחק Haversine, עלות הובלה, ציון 0–100 ומייל</td>
+                    <td>Pydantic Enum + Pillow + SHA-256 + Quarantine</td>
+                  </tr>
+                  <tr>
+                    <td><strong>תהליך 3 (Room Staging)</strong></td>
+                    <td>הצבת הרהיט בחדר (Cloudflare FLUX.2 Klein 4B -> גיבוי 9B)</td>
+                    <td>Cache קשיח (Idempotency), שמירה אטומית ומעקב מכסה (התראה ב-100)</td>
+                    <td>Pillow (תקינות, רזולוציה >= 256px, מניעת תמונה ריקה) + Quarantine</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       </div>
     </section>
   </main>
 
-  <!-- =========================================================
-       EDITORIAL COMPARISON STUDIO MODAL (WITH BEFORE/AFTER SLIDER)
-       ========================================================= -->
+  <!-- =====================================================================
+       WARM GLASS COMPARISON STUDIO MODAL (BEFORE/AFTER SLIDER + DSS)
+       ===================================================================== -->
   <div id="itemModal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal-card">
       <div class="modal-head">
         <div>
-          <span class="section-kicker mono">STAGING STUDIO &amp; DSS BREAKDOWN</span>
-          <h3 id="modalTitle">פרטי מוצר ופירוט ציון DSS</h3>
-          <p class="muted" id="modalSubtitle"></p>
+          <h3 id="modalTitle">פרטי מוצר ופירוט ציון</h3>
+          <p class="section-sub-sm" id="modalSubtitle"></p>
         </div>
         <button class="modal-close" id="modalCloseBtn" aria-label="סגור חלון">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
             <line x1="18" y1="6" x2="6" y2="18"/>
             <line x1="6" y1="6" x2="18" y2="18"/>
           </svg>
         </button>
       </div>
 
-      <!-- Mode switch when staged image exists -->
       <div class="modal-view-switch hidden" id="modalViewSwitch">
-        <button type="button" class="switch-pill active" id="btnViewSlider">השוואת לפני / אחרי (סליידר חי)</button>
+        <button type="button" class="switch-pill active" id="btnViewSlider">השוואת לפני / אחרי</button>
         <button type="button" class="switch-pill" id="btnViewSide">מודעה מקורית מול הדמיה</button>
       </div>
 
-      <!-- Interactive Before/After Reveal Slider (Room vs Staged Room) -->
       <div id="compareSliderWrap" class="compare-slider-wrap hidden">
         <div class="compare-stage" id="compareStage">
           <img id="compareAfterImg" class="compare-img" alt="הדמיה בחדר שלך">
@@ -516,21 +489,20 @@
           </div>
           <div class="compare-handle" id="compareHandle" aria-hidden="true">
             <div class="compare-knob">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="15 18 9 12 15 6"/>
               </svg>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="9 18 15 12 9 6"/>
               </svg>
             </div>
           </div>
-          <span class="compare-tag tag-right">החדר המקורי שלך</span>
+          <span class="compare-tag tag-right">החדר המקורי</span>
           <span class="compare-tag tag-left">הדמיה עם הרהיט</span>
-          <input type="range" id="compareRange" class="compare-range-input" min="0" max="100" value="50" aria-label="השוואת תמונת החדר לפני ואחרי הדמיה">
+          <input type="range" id="compareRange" class="compare-range-input" min="0" max="100" value="50" aria-label="סליידר השוואה לפני ואחרי">
         </div>
       </div>
 
-      <!-- Classic Side-by-Side Comparison -->
       <div class="modal-images" id="modalSideImages">
         <div class="modal-img-box">
           <div class="modal-img-label">תמונת המודעה המקורית</div>
@@ -543,34 +515,27 @@
       </div>
 
       <div class="dss-box">
-        <div class="row-between" style="margin-bottom:12px;">
-          <h4>פירוט חישוב ציון ההתאמה הדטרמיניסטי (DSS – אפס AI בחישוב)</h4>
-          <span class="dss-total-pill mono" id="modalTotalScore">--/100</span>
+        <div class="dss-head">
+          <h4>פירוט ציון ההתאמה הדטרמיניסטי (DSS)</h4>
+          <span class="dss-total num" id="modalTotalScore">-- / 100</span>
         </div>
         <div class="dss-bars" id="modalDssBars"></div>
       </div>
 
       <div class="modal-footer">
-        <button id="modalStageBtn" class="btn btn-accent">הצג לי הדמיה של המוצר בחדר שלי</button>
-        <a id="modalOrigLink" class="btn btn-outline" target="_blank" rel="noopener">
-          <span>מעבר למודעה המקורית</span>
-          <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
-            <polyline points="15 3 21 3 21 9"/>
-            <line x1="10" y1="14" x2="21" y2="3"/>
-          </svg>
-        </a>
+        <button id="modalStageBtn" class="btn btn-terracotta">הצג לי הדמיה של המוצר בחדר שלי</button>
+        <a id="modalOrigLink" class="btn btn-soft" target="_blank" rel="noopener">מעבר למודעה המקורית</a>
       </div>
     </div>
   </div>
 
-  <!-- Editorial Toast Stack -->
+  <!-- Warm Floating Toast Stack -->
   <div id="toastStack" class="toast-stack" aria-live="polite"></div>
 
   <footer class="footer">
-    <div class="container footer-inner">
+    <div class="wrap footer-inner">
       <span>SecondHand RoomFit – קבוצה 14</span>
-      <span class="footer-sep">|</span>
+      <span class="footer-dot">·</span>
       <span>יסודות מערכות מידע (364-1-4141) – אוניברסיטת בן-גוריון בנגב</span>
     </div>
   </footer>
