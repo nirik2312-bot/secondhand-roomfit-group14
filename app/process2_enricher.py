@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import re
+import sqlite3
 import time
 import uuid
 from pathlib import Path
@@ -52,10 +53,25 @@ class RawMatchInput(BaseModel):
     image_url: Optional[str] = None
     description: Optional[str] = None
 
-    @field_validator("raw_city", "style_match_level", "source_site", "title", "listing_url", mode="before")
+    @field_validator("raw_city", "style_match_level", "source_site", "listing_url", mode="before")
     @classmethod
     def coerce_str(cls, v: Any) -> str:
         return str(v or "").strip()
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def coerce_and_trim_title(cls, v: Any) -> str:
+        return str(v or "").strip()[:240]
+
+    @field_validator("source_site", mode="after")
+    @classmethod
+    def normalize_source_site(cls, v: str) -> str:
+        low = v.strip().lower()
+        if any(k in low for k in ("למסירה", "lemesira", "lamesira")):
+            return "למסירה"
+        if any(k in low for k in ("אגורה", "agora")):
+            return "אגורה"
+        return v or "אגורה"
 
     @field_validator("price_ils", mode="before")
     @classmethod
@@ -90,6 +106,45 @@ class ExtractedAttributesGate(BaseModel):
     shape_match: Literal["גבוהה", "בינונית", "נמוכה", "לא צוין"] = "לא צוין"
     material_style_match: Literal["גבוהה", "בינונית", "נמוכה", "לא צוין"] = "לא צוין"
 
+    @field_validator("item_condition", mode="before")
+    @classmethod
+    def normalize_condition(cls, v: Any) -> Any:
+        s = str(v or "").strip()
+        cond_aliases = {
+            "חדש": "כמו חדש",
+            "חדשה": "כמו חדש",
+            "מעולה": "כמו חדש",
+            "מצוין": "כמו חדש",
+            "מצוינת": "כמו חדש",
+            "משומש": "טוב",
+            "משומשת": "טוב",
+            "תקין": "טוב",
+            "תקינה": "טוב",
+            "שמור": "טוב",
+            "שמורה": "טוב",
+            "טובה": "טוב",
+            "סביר": "טוב",
+            "לתיקון": "דורש תיקון",
+            "פגום": "דורש תיקון",
+            "בלוי": "דורש תיקון",
+            "": "לא צוין",
+        }
+        return cond_aliases.get(s, s)
+
+    @field_validator("size_class", mode="before")
+    @classmethod
+    def normalize_size(cls, v: Any) -> Any:
+        s = str(v or "").strip()
+        return {"קטנה": "קטן", "בינונית": "בינוני", "גדולה": "גדול"}.get(s, s)
+
+    @field_validator("visual_style_match", "color_match", "shape_match", "material_style_match", mode="before")
+    @classmethod
+    def normalize_match_level(cls, v: Any) -> Any:
+        s = str(v or "").strip()
+        if not s:
+            return "לא צוין"
+        return {"גבוה": "גבוהה", "בינוני": "בינונית", "נמוך": "נמוכה"}.get(s, s)
+
     @field_validator("neighborhood", mode="before")
     @classmethod
     def clean_neighborhood(cls, v: Any) -> str:
@@ -98,7 +153,10 @@ class ExtractedAttributesGate(BaseModel):
     @field_validator("dimensions_text", "pickup_details", mode="before")
     @classmethod
     def clean_spec(cls, v: Any) -> str:
-        return str(v or "").strip()[:140]
+        s = str(v or "").strip()[:140]
+        if s.lower() in ("לא צוין", "אין", "ללא", "none", "null", "n/a", "-", "–", "—"):
+            return ""
+        return s
 
     @field_validator("short_summary_he", mode="before")
     @classmethod
@@ -245,6 +303,44 @@ def fetch_listing_page_details(
                     image_url = urljoin(url, src)
                     break
 
+        # 2B. Collect up to 3 extra gallery photos belonging strictly to THIS listing
+        # (enables Gemini Vision OCR on seller text slides, IKEA dimension screenshots, labels & defects)
+        extra_image_urls: list[str] = []
+        primary_base = image_url.split("?", 1)[0] if image_url else ""
+        seen_img_bases = {primary_base} if primary_base else set()
+        is_lemesira = "lemesira.co.il" in url.lower() or "lamesira.co.il" in url.lower()
+        agora_deal_match = re.search(r"/(\d+)_o\.asp|dealId=(\d+)", url, flags=re.IGNORECASE)
+        agora_deal_id = (agora_deal_match.group(1) or agora_deal_match.group(2)) if agora_deal_match else ""
+        gallery_scope = soup.select_one("main") or soup
+        for img in gallery_scope.find_all("img"):
+            if img.find_parent("a") is not None and is_lemesira:
+                continue  # Skip related-listings cards wrapped in <a>
+            src = (img.get("src") or img.get("data-src") or "").strip()
+            if not src:
+                continue
+            full_src = urljoin(url, src)
+            low = full_src.lower()
+            img_host = (urlparse(full_src).hostname or "").lower()
+            if not any(img_host == d or img_host.endswith("." + d) for d in ("lemesira.co.il", "lamesira.co.il", "agora.co.il")):
+                continue  # Strict host allowlist prevents foreign/tracking pixels
+            if is_lemesira:
+                if "/listing-images/" not in low:
+                    continue
+                full_src = full_src.split("?", 1)[0]  # Full-res without ?variant=card for crisp OCR
+            else:
+                if "deals_images" not in low or any(b in low for b in ("agora200", "logo", "icon", "placeholder")):
+                    continue
+                # Prevent pulling sidebar related-deal thumbnails on Agora: MUST match current deal ID!
+                if agora_deal_id and agora_deal_id not in low:
+                    continue
+            base_src = full_src.split("?", 1)[0]
+            if base_src in seen_img_bases:
+                continue
+            seen_img_bases.add(base_src)
+            extra_image_urls.append(full_src)
+            if len(extra_image_urls) >= 3:
+                break
+
         # 3. Extract full listing description without pulling related-ads cards at bottom of page
         og_desc = soup.find("meta", attrs={"property": "og:description"}) or soup.find(
             "meta", attrs={"name": "description"}
@@ -260,7 +356,6 @@ def fetch_listing_page_details(
         if og_text:
             desc_parts.append(og_text)
 
-        is_lemesira = "lemesira.co.il" in url.lower() or "lamesira.co.il" in url.lower()
         if is_lemesira:
             main_el = soup.select_one("main")
             if main_el:
@@ -282,7 +377,13 @@ def fetch_listing_page_details(
                         break
 
         full_desc = " | ".join(dict.fromkeys([d for d in desc_parts if d]))[:1200]
-        return {"ok": True, "image_url": image_url, "description": full_desc, "page_city": page_city}
+        return {
+            "ok": True,
+            "image_url": image_url,
+            "extra_image_urls": extra_image_urls,
+            "description": full_desc,
+            "page_city": page_city,
+        }
     except Exception as exc:
         return {"ok": False, "error": f"FETCH_ERROR: {exc}"}
 
@@ -370,7 +471,12 @@ def _deterministic_heuristic_extract(title: str, description: str, furniture_typ
     }
 
 
-def _load_small_jpeg_b64(image_ref: str, max_dim: int = 512) -> Optional[str]:
+def _load_small_jpeg_b64(
+    image_ref: str,
+    max_dim: int = 512,
+    timeout: int = 8,
+    session: Optional[requests.Session] = None,
+) -> Optional[str]:
     """Safely loads a local (/media/uploads/...) or remote image as compact base64 JPEG for Gemini Vision."""
     if not image_ref:
         return None
@@ -380,8 +486,9 @@ def _load_small_jpeg_b64(image_ref: str, max_dim: int = 512) -> Optional[str]:
         if image_ref.startswith("/media/uploads/"):
             raw = (UPLOADS_DIR / image_ref.split("/media/uploads/", 1)[1]).read_bytes()
         elif image_ref.startswith("http"):
-            r = requests.get(image_ref, headers=HTTP_HEADERS, timeout=10)
-            if r.status_code != 200 or not r.content:
+            getter = session.get if session is not None else requests.get
+            r = getter(image_ref, headers=HTTP_HEADERS, timeout=timeout)
+            if r.status_code != 200 or not r.content or len(r.content) > 10 * 1024 * 1024:
                 return None
             raw = r.content
         else:
@@ -406,10 +513,12 @@ def extract_attributes_with_gemini(
     furniture_type: str,
     inspiration_image_ref: str = "",
     item_image_ref: str = "",
+    extra_image_refs: Optional[list[str]] = None,
 ) -> tuple[dict[str, Any], str]:
     """
     AI step in Process 2: extracts structured JSON fields from unstructured Hebrew listing text
-    AND visually compares the listing photo against the user's inspiration photo (category + style)
+    AND inspects ALL listing photos (main + up to 3 extra gallery photos for OCR of dimensions,
+    brands, accessories, defects or text cards) + visual style comparison against inspiration photo
     using free Gemini 3.1 Flash-Lite multimodal API.
     Returns (raw_dict, provider_label). Output MUST pass ExtractedAttributesGate!
     """
@@ -421,15 +530,37 @@ def extract_attributes_with_gemini(
     model = settings["GEMINI_TEXT_MODEL"]
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
 
-    insp_b64 = _load_small_jpeg_b64(inspiration_image_ref)
-    item_b64 = _load_small_jpeg_b64(item_image_ref)
+    insp_b64 = _load_small_jpeg_b64(inspiration_image_ref, max_dim=512, timeout=6)
+    item_b64 = _load_small_jpeg_b64(item_image_ref, max_dim=640, timeout=6)
+    extra_b64s: list[str] = []
+    if extra_image_refs:
+        extra_t0 = time.perf_counter()
+        sess = requests.Session()
+        try:
+            for ref in extra_image_refs[:3]:
+                if time.perf_counter() - extra_t0 > 6.0:
+                    break  # Hard 6s wall-clock cap on extra gallery downloads
+                b64 = _load_small_jpeg_b64(ref, max_dim=768, timeout=4, session=sess)
+                if b64:
+                    extra_b64s.append(b64)
+        finally:
+            sess.close()
+
     has_both_vision = bool(insp_b64 and item_b64)
     has_item_only_vision = bool(item_b64 and not insp_b64)
+    extra_note = (
+        f"מצורפות גם {len(extra_b64s)} תמונות נוספות מאותה מודעה (תמונות המשך). "
+        "סרוק בעיון את כל תמונות ההמשך וקרא מהן כל טקסט, מידה, מותג, דגם, מדבקה, צילום מסך של מידות, אביזרים או הערות של המוכר (במיוחד אם בטקסט כתוב 'פרטים בתמונות' / 'הפירוט בתמונות'). "
+        "שים לב: את צבע/צורה/סגנון/קטגוריית המוצר שפוט לפי התמונה הראשית של המוצר – שקופית טקסט או רקע של חדר בתמונות ההמשך אינם פוסלים את המוצר ואינם מורידים ציון צבע!\n"
+        if extra_b64s
+        else "אם מופיע טקסט, מידה, מדבקה או מותג בתוך תמונת המודעה – קרא אותו ושלב אותו בנתונים.\n"
+    )
 
     if has_both_vision:
         vision_instructions = (
             f'חשוב מאוד: בתמונה 1 (תמונת ההשראה) עשויים להופיע כמה רהיטים בחדר. התמקד אך ורק ברהיט מסוג "{furniture_type}" בתוך תמונה 1 והתעלם מיתר הרהיטים בחדר ההשראה!\n'
-            '- "category_match": true רק אם הפריט שבתמונה 2 (תמונת המודעה) ובתיאור הוא אכן פריט שלם מהסוג המבוקש '
+            f"{extra_note}"
+            '- "category_match": true רק אם הפריט שבתמונות המודעה (תמונה 2 ואילך) ובתיאור הוא אכן פריט שלם מהסוג המבוקש '
             f'("{furniture_type}") ולא פריט מקטגוריה אחרת (למשל שולחן כתיבה/ספרייה/שולחן אוכל אינם "שולחן סלון") ולא כיסוי/כרית/חלק שבור; אחרת false.\n'
             '- "color_match": השווה את הצבע והגוון של הפריט במודעה (תמונה 2) מול הפריט המבוקש בתמונה 1. אחד בלבד: "גבוהה", "בינונית", "נמוכה".\n'
             '- "shape_match": השווה את הצורה, המבנה והפרופורציות (עגול/מלבני/נמוך/גבוה) של הפריט בתמונה 2 מול הפריט המבוקש בתמונה 1. אחד בלבד: "גבוהה", "בינונית", "נמוכה".\n'
@@ -438,7 +569,8 @@ def extract_attributes_with_gemini(
         )
     elif has_item_only_vision:
         vision_instructions = (
-            '- "category_match": true רק אם הפריט המצולם בתמונה המצורפת ובתיאור הוא אכן פריט שלם מהסוג המבוקש '
+            f"{extra_note}"
+            '- "category_match": true רק אם הפריט המצולם בתמונות המודעה ובתיאור הוא אכן פריט שלם מהסוג המבוקש '
             f'("{furniture_type}") ולא פריט מקטגוריה אחרת ולא כיסוי/אביזר/חלק שבור; אחרת false.\n'
             '- "color_match": "לא צוין"\n'
             '- "shape_match": "לא צוין"\n'
@@ -461,45 +593,60 @@ def extract_attributes_with_gemini(
         '- "size_class": אחד מהערכים המדויקים בלבד: "קטן", "בינוני", "גדול"\n'
         '- "floor_no_elevator": true או false\n'
         '- "neighborhood": שם השכונה אם מוזכר, אחרת מחרוזת ריקה\n'
-        '- "dimensions_text": כל המידות שמופיעות במודעה (רוחב, אורך, עומק, גובה, קוטר) בפורמט קצר ומדויק למשל "רוחב 143 · עומק 41 · גובה 64 ס\\"מ"; אל תשמיט אף מידה! אם אין מידות במודעה החזר מחרוזת ריקה\n'
-        '- "pickup_details": פרטי איסוף חשובים אם מופיעים (קומה, יש/ללא מעלית, נדרש/ללא פירוק) בפורמט קצר למשל "קומה 3 · יש מעלית · ללא פירוק"; אחרת מחרוזת ריקה\n'
-        '- "short_summary_he": תיאור תמציתי ומועיל בעברית עד 200 תווים שכולל את כל הפרטים החשובים מהמודעה (מידות מלאות, חומר/צבע, תכונות מיוחדות כמו ארגז מצעים/נפתחת למיטה/מדפים, מצב/פגמים ואיסוף) בלי להשמיט נתונים מספריים\n'
+        '- "dimensions_text": כל המידות שמופיעות בטקסט או בתמונות המודעה, מסודרות בצורה נקייה ואחידה (למשל "רוחב 143 · עומק 41 · גובה 64 ס\\"מ" או "רוחב 103 · גובה 69 ס\\"מ"). אם המידות כתובות בצורה מבולגנת כמו 69*103 סדר אותן נקי; אל תשמיט אף מידה! אם אין מידות בכלל החזר מחרוזת ריקה\n'
+        '- "pickup_details": פרטי איסוף חשובים אם מופיעים בטקסט או בתמונות (קומה, יש/ללא מעלית, נדרש/ללא פירוק) בפורמט קצר למשל "קומה 3 · יש מעלית · ללא פירוק"; אחרת מחרוזת ריקה\n'
+        '- "short_summary_he": תיאור נקי, מסודר ומועיל בעברית עד 210 תווים שמרכז את כל המידע החשוב מהטקסט ומהתמונות: מותג/דגם, מידות מסודרות, תכונות מיוחדות (לא חכמה / נפתחת למיטה / ארגז מצעים / מדפים), אביזרים נלווים (שלט, מתקן תלייה, מזרן) ופגמים אם יש. אל תכתוב משפטים ריקים כמו "למסירה בחינם בעיר X" או "פרטים נוספים בתמונות" – שלוף וכתוב את הפרטים עצמם!\n'
         f"{vision_instructions}\n"
         f"סוג מבוקש: {furniture_type}\n"
         f"כותרת: {title}\n"
         f"תיאור: {description}\n"
     )
-    parts: list[dict[str, Any]] = [{"text": prompt}]
+    base_parts: list[dict[str, Any]] = [{"text": prompt}]
     if has_both_vision:
-        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": insp_b64}})
-        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": item_b64}})
+        base_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": insp_b64}})
+        base_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": item_b64}})
     elif has_item_only_vision:
-        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": item_b64}})
+        base_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": item_b64}})
 
-    payload = {
-        "contents": [{"parts": parts}],
-        "generationConfig": {
-            "temperature": 0.0,
-            "responseMimeType": "application/json",
-        },
-    }
-    try:
-        resp = requests.post(url, json=payload, timeout=16)
-        if resp.status_code != 200:
-            return _deterministic_heuristic_extract(title, description, furniture_type), f"fallback_http_{resp.status_code}"
-        data = resp.json()
-        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-        if text.startswith("```"):
-            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
-        parsed = json.loads(text)
-        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
-            parsed = parsed[0]
-        if not isinstance(parsed, dict):
-            return _deterministic_heuristic_extract(title, description, furniture_type), "fallback_non_dict"
-        provider_tag = "gemini_vision" if (has_both_vision or has_item_only_vision) else "gemini_text"
-        return parsed, provider_tag
-    except Exception:
-        return _deterministic_heuristic_extract(title, description, furniture_type), "fallback_parse_error"
+    full_parts = list(base_parts)
+    if has_both_vision or has_item_only_vision:
+        for eb64 in extra_b64s:
+            full_parts.append({"inline_data": {"mime_type": "image/jpeg", "data": eb64}})
+
+    def _invoke_gemini(req_parts: list[dict[str, Any]], req_timeout: int) -> tuple[Optional[dict[str, Any]], str]:
+        payload = {
+            "contents": [{"parts": req_parts}],
+            "generationConfig": {
+                "temperature": 0.0,
+                "responseMimeType": "application/json",
+            },
+        }
+        try:
+            resp = requests.post(url, json=payload, timeout=req_timeout)
+            if resp.status_code != 200:
+                return None, f"fallback_http_{resp.status_code}"
+            data = resp.json()
+            text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            if text.startswith("```"):
+                text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
+            parsed = json.loads(text)
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                parsed = parsed[0]
+            if not isinstance(parsed, dict):
+                return None, "fallback_non_dict"
+            return parsed, "ok"
+        except Exception:
+            return None, "fallback_parse_error"
+
+    parsed, err_code = _invoke_gemini(full_parts, 18 if extra_b64s else 15)
+    # Graceful degradation: if multi-image payload failed, retry cleanly with primary image(s) only!
+    if parsed is None and extra_b64s:
+        parsed, err_code = _invoke_gemini(base_parts, 14)
+
+    if parsed is None:
+        return _deterministic_heuristic_extract(title, description, furniture_type), err_code
+    provider_tag = "gemini_vision" if (has_both_vision or has_item_only_vision) else "gemini_text"
+    return parsed, provider_tag
 
 
 def run_process2_enrich(
@@ -534,8 +681,13 @@ def run_process2_enrich(
     approved_items: list[dict[str, Any]] = []
     quarantined_count = 0
     providers_seen: set[str] = set()
+    budget_stopped = False
 
-    for m in payload.matches:
+    for idx, m in enumerate(payload.matches[:15]):
+        # Hard 70s wall-clock guard per batch so Make/Web never hits Render's 100s HTTP proxy timeout
+        if idx > 0 and (time.perf_counter() - t0) > 70.0:
+            budget_stopped = True
+            break
         url_hash = sha256_text(canonicalize_listing_url(m.listing_url))
 
         # Save raw record
@@ -595,15 +747,25 @@ def run_process2_enrich(
             quarantined_count += 1
             continue
 
-        # Deep fetch real image, full description & authoritative listing city from listing page
+        # Deep fetch real image, extra gallery photos, full description & authoritative listing city
+        # Also fetch when Make pre-supplied a short description or one pointing to extra photos ("בתמונות")!
         image_url = (m.image_url or "").strip()
         description = (m.description or "").strip()
+        extra_image_urls: list[str] = []
         page_city = ""
-        if not skip_network_fetch and (not image_url or not description):
+        wants_deep_page = (
+            not image_url
+            or not description
+            or len(description) < 60
+            or any(k in description for k in ("בתמונות", "בתמונה", "לפי התמונות"))
+        )
+        if not skip_network_fetch and wants_deep_page:
             page_info = fetch_listing_page_details(m.listing_url)
             if page_info.get("ok"):
                 image_url = image_url or page_info.get("image_url", "")
-                description = description or page_info.get("description", "")
+                if len(page_info.get("description", "")) > len(description):
+                    description = page_info["description"]
+                extra_image_urls = page_info.get("extra_image_urls", [])
                 page_city = page_info.get("page_city", "")
 
         # GATE 2B: Deterministic Sold / Already Given Away Listing Gate
@@ -661,13 +823,14 @@ def run_process2_enrich(
             quarantined_count += 1
             continue
 
-        # AI STEP: Extract unstructured attributes + visual category/style check against inspiration image
+        # AI STEP: Extract unstructured attributes + OCR extra gallery photos + visual category/style check
         raw_attrs, provider_label = extract_attributes_with_gemini(
             title=m.title,
             description=description,
             furniture_type=furniture_type,
             inspiration_image_ref="" if skip_network_fetch else search_row.get("inspiration_image_path", ""),
             item_image_ref="" if skip_network_fetch else image_url,
+            extra_image_refs=[] if skip_network_fetch else extra_image_urls,
         )
         providers_seen.add(provider_label)
 
@@ -712,12 +875,15 @@ def run_process2_enrich(
         eff_shape = "" if validated_attrs.shape_match == "לא צוין" else validated_attrs.shape_match
         eff_mat = "" if validated_attrs.material_style_match == "לא צוין" else validated_attrs.material_style_match
 
-        # Zero-loss deterministic merge for dimensions & pickup specs (never drop depth/height/floor!)
+        # Zero-loss smart merge for dimensions & pickup specs:
+        # Prefer AI's cleanly organized dimensions (including OCR from extra photos!) unless deterministic regex found MORE numbers.
         det_dims, det_pickup = extract_structured_specs(m.title, description)
         ai_dims = (validated_attrs.dimensions_text or "").strip()
         ai_pickup = (validated_attrs.pickup_details or "").strip()
-        final_dims = det_dims if (det_dims and len(re.findall(r"\d+", det_dims)) >= len(re.findall(r"\d+", ai_dims))) else (ai_dims or det_dims)
-        final_pickup = det_pickup if (det_pickup and len(det_pickup) >= len(ai_pickup)) else (ai_pickup or det_pickup)
+        ai_num_cnt = len(re.findall(r"\d+", ai_dims))
+        det_num_cnt = len(re.findall(r"\d+", det_dims))
+        final_dims = ai_dims if (ai_dims and ai_num_cnt >= det_num_cnt) else (det_dims or ai_dims)
+        final_pickup = ai_pickup if (ai_pickup and len(ai_pickup) >= len(det_pickup)) else (det_pickup or ai_pickup)
 
         # PURE DETERMINISTIC CORE (ZERO AI): Distance, Delivery Cost, Pure Visual Fit Score
         dist_km = haversine_km(user_city, norm_city)
@@ -743,49 +909,71 @@ def run_process2_enrich(
             description_len=len(description),
         )
 
-        # Persist verified catalog item
-        with get_conn(db_path) as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO catalog_items (
-                    search_id, source_site, title, city, neighborhood,
-                    listing_url, url_hash, image_url, description, short_summary_he,
-                    dimensions_text, pickup_details,
-                    item_condition, size_class, floor_no_elevator, style_match_level,
-                    color_match, shape_match, material_style_match,
-                    price_ils, distance_km, estimated_delivery_ils, total_cost_ils,
-                    fit_score, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    payload.search_id,
-                    m.source_site,
-                    m.title,
-                    norm_city,
-                    validated_attrs.neighborhood,
-                    m.listing_url,
-                    url_hash,
-                    image_url,
-                    description,
-                    validated_attrs.short_summary_he or m.title,
-                    final_dims,
-                    final_pickup,
-                    validated_attrs.item_condition,
-                    validated_attrs.size_class,
-                    1 if validated_attrs.floor_no_elevator else 0,
-                    effective_style_match,
-                    eff_color,
-                    eff_shape,
-                    eff_mat,
-                    m.price_ils,
-                    dist_km,
-                    est_delivery,
-                    total_cost,
-                    fit_score,
-                    utc_now_iso(),
-                ),
+        # Infer canonical source_site from listing_url if Make left it generic
+        eff_source_site = m.source_site
+        low_url = m.listing_url.lower()
+        if "lemesira.co.il" in low_url or "lamesira.co.il" in low_url:
+            eff_source_site = "למסירה"
+        elif "agora.co.il" in low_url:
+            eff_source_site = "אגורה"
+
+        # Persist verified catalog item (guard against concurrent duplicate webhook races)
+        try:
+            with get_conn(db_path) as conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO catalog_items (
+                        search_id, source_site, title, city, neighborhood,
+                        listing_url, url_hash, image_url, description, short_summary_he,
+                        dimensions_text, pickup_details,
+                        item_condition, size_class, floor_no_elevator, style_match_level,
+                        color_match, shape_match, material_style_match,
+                        price_ils, distance_km, estimated_delivery_ils, total_cost_ils,
+                        fit_score, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        payload.search_id,
+                        eff_source_site,
+                        m.title,
+                        norm_city,
+                        validated_attrs.neighborhood,
+                        m.listing_url,
+                        url_hash,
+                        image_url,
+                        description,
+                        validated_attrs.short_summary_he or m.title,
+                        final_dims,
+                        final_pickup,
+                        validated_attrs.item_condition,
+                        validated_attrs.size_class,
+                        1 if validated_attrs.floor_no_elevator else 0,
+                        effective_style_match,
+                        eff_color,
+                        eff_shape,
+                        eff_mat,
+                        m.price_ils,
+                        dist_km,
+                        est_delivery,
+                        total_cost,
+                        fit_score,
+                        utc_now_iso(),
+                    ),
+                )
+                item_id = int(cur.lastrowid)
+        except sqlite3.IntegrityError:
+            add_quarantine(
+                search_id=payload.search_id,
+                process_name="Process2_Enricher",
+                source_site=eff_source_site,
+                listing_url=m.listing_url,
+                title=m.title,
+                rejection_reason="DUPLICATE_LISTING_SHA256",
+                raw_payload=m.model_dump(),
+                db_path=db_path,
             )
-            item_id = int(cur.lastrowid)
+            quarantined_count += 1
+            continue
 
         approved_items.append(
             {
@@ -830,7 +1018,8 @@ def run_process2_enrich(
         items_approved=len(approved_items),
         items_quarantined=quarantined_count,
         duration_ms=duration_ms,
-        details=f"email={email_status['reason']}",
+        details=f"email={email_status['reason']}"
+        + (", batch_time_budget_capped=true" if budget_stopped else ""),
         db_path=db_path,
     )
 

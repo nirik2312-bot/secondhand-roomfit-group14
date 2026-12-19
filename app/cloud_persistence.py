@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 from typing import Optional
 
 import requests
@@ -41,13 +42,16 @@ def upload_bytes_to_supabase(
     url = f"{base}/storage/v1/object/{bucket}/{remote_path.lstrip('/')}"
     headers = _headers(content_type)
     headers["x-upsert"] = "true"
-    try:
-        r = requests.post(url, headers=headers, data=data, timeout=20)
-        if r.status_code in (200, 201):
-            return f"{base}/storage/v1/object/public/{bucket}/{remote_path.lstrip('/')}"
-        return None
-    except Exception:
-        return None
+    for attempt in range(2):
+        try:
+            r = requests.post(url, headers=headers, data=data, timeout=20)
+            if r.status_code in (200, 201):
+                return f"{base}/storage/v1/object/public/{bucket}/{remote_path.lstrip('/')}"
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(0.8)
+    return None
 
 
 def download_bytes_from_supabase(remote_path: str) -> Optional[bytes]:

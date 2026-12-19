@@ -759,7 +759,13 @@ def export_catalog_csv(
     writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
     writer.writeheader()
     for row in items:
-        writer.writerow(row)
+        safe_row = {}
+        for k in fieldnames:
+            val = row.get(k, "")
+            if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@"):
+                val = " " + val  # Neutralizes Excel CSV formula injection
+            safe_row[k] = val
+        writer.writerow(safe_row)
     buf.seek(0)
     return StreamingResponse(
         iter([buf.getvalue()]),

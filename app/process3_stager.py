@@ -375,7 +375,11 @@ def run_process3_stage_item(
             details=str(exc),
             db_path=db_path,
         )
-        return {"ok": False, "error": f"לא ניתן לטעון את תמונת הרהיט או החדר: {exc}", "quota": get_quota_status(db_path)}
+        return {
+            "ok": False,
+            "error": "לא הצלחנו לטעון את תמונת הפריט מהאתר המקורי – נסו פריט אחר.",
+            "quota": get_quota_status(db_path=db_path),
+        }
 
     prompt = load_prompt_template().format(
         item_title=item["title"],
