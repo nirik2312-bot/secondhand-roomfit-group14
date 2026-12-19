@@ -4,9 +4,18 @@ const state = {
   cardViewMode: {}, // item_id -> 'staged' | 'original'
   systemHealth: null,
   activeModalItemId: null,
+  modalCompareMode: "slider", // 'slider' | 'side'
 };
 
 const $ = (id) => document.getElementById(id);
+
+const ICONS = {
+  pin: '<svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg>',
+  truck: '<svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="3" width="15" height="13"/><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/></svg>',
+  spark: '<svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>',
+  box: '<svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>',
+  ext: '<svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>',
+};
 
 function escapeHtml(str) {
   return String(str ?? "")
@@ -26,10 +35,25 @@ function handleImgError(imgEl) {
   imgEl.src =
     "data:image/svg+xml;charset=UTF-8," +
     encodeURIComponent(
-      '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="240" viewBox="0 0 400 240"><rect width="400" height="240" fill="#efede7"/><text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" fill="#64748b" font-family="Arial" font-size="16">תמונה לא זמינה</text></svg>'
+      '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300"><rect width="400" height="300" fill="#ebe3d6"/><text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" fill="#6c6359" font-family="Heebo, Arial" font-size="15">תמונה אינה זמינה</text></svg>'
     );
 }
 window.handleImgError = handleImgError;
+
+function showToast(message, type = "ok") {
+  const stack = $("toastStack");
+  if (!stack) return;
+  const el = document.createElement("div");
+  el.className = `toast ${type === "error" ? "toast-error" : "toast-ok"}`;
+  el.textContent = message;
+  stack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transform = "translateY(8px)";
+    el.style.transition = "all 0.28s ease";
+    setTimeout(() => el.remove(), 300);
+  }, 4200);
+}
 
 function formatHeDate(isoStr) {
   if (!isoStr) return "";
@@ -38,21 +62,48 @@ function formatHeDate(isoStr) {
   return `${m[3]}.${m[2]}.${m[1]} | ${m[4]}:${m[5]}`;
 }
 
+function moveTabIndicator() {
+  const container = $("mainTabs");
+  const indicator = $("tabIndicator");
+  const activeBtn = container?.querySelector(".tab-btn.active");
+  if (!container || !indicator || !activeBtn) return;
+
+  const containerRect = container.getBoundingClientRect();
+  const btnRect = activeBtn.getBoundingClientRect();
+  const offsetLeft = btnRect.left - containerRect.left - 4;
+  indicator.style.width = `${btnRect.width}px`;
+  indicator.style.transform = `translateX(${offsetLeft}px)`;
+  indicator.style.opacity = "1";
+}
+
 function switchTab(tabName) {
   document.querySelectorAll(".tab-btn").forEach((b) => {
-    b.classList.toggle("active", b.dataset.tab === tabName);
+    const isAct = b.dataset.tab === tabName;
+    b.classList.toggle("active", isAct);
+    b.setAttribute("aria-selected", isAct ? "true" : "false");
   });
   document.querySelectorAll(".tab-panel").forEach((p) => {
-    p.classList.toggle("active", p.id === `tab-${tabName}`);
+    const isAct = p.id === `tab-${tabName}`;
+    p.classList.remove("active");
+    if (isAct) {
+      // Force reflow so viewEnter animation plays smoothly every transition
+      void p.offsetWidth;
+      p.classList.add("active");
+    }
   });
+  moveTabIndicator();
+  if (window.scrollY > 140) {
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
   if (tabName === "catalog") loadCatalog();
   if (tabName === "audit") loadAuditAndQuarantine();
 }
+window.switchTab = switchTab;
 
 function renderQuota(q) {
   if (!q) return;
   const pill = $("quotaPill");
-  $("quotaPillValue").textContent = `${q.remaining} נותרו מתוך ${q.monthly_limit}`;
+  $("quotaPillValue").textContent = `${q.remaining} / ${q.monthly_limit}`;
   pill.classList.toggle("warning", Boolean(q.alert_active));
 
   const banner = $("quotaAlertBanner");
@@ -84,8 +135,11 @@ function renderSystemHealth(h) {
     .map(
       (r) => `
       <div class="health-pill">
-        <span>${escapeHtml(r.label)}</span>
-        <span class="${r.ok ? "health-ok" : "health-pending"}">${r.ok ? "● " : "○ "}${escapeHtml(r.val)}</span>
+        <span class="health-label">${escapeHtml(r.label)}</span>
+        <span class="${r.ok ? "health-ok" : "health-pending"}">
+          <span class="status-dot"></span>
+          <span>${escapeHtml(r.val)}</span>
+        </span>
       </div>`
     )
     .join("");
@@ -121,12 +175,12 @@ function setupImagePreview(inputId, wrapId, zoneId) {
   function applyFile(file) {
     if (!file) return;
     if (!file.type.startsWith("image/")) {
-      alert("ניתן להעלות קובץ תמונה בלבד (JPG, PNG או WebP).");
+      showToast("ניתן להעלות קובץ תמונה בלבד (JPG, PNG או WebP).", "error");
       input.value = "";
       return;
     }
     if (file.size > 10 * 1024 * 1024) {
-      alert("גודל התמונה חורג מ-10MB. אנא בחר תמונה קטנה יותר.");
+      showToast("גודל התמונה חורג מ-10MB. אנא בחר תמונה קטנה יותר.", "error");
       input.value = "";
       return;
     }
@@ -184,15 +238,15 @@ async function loadSearches() {
       return `
         <div class="search-row">
           <div>
-            <strong>#${s.id} – ${escapeHtml(s.furniture_type)} ב-${escapeHtml(s.city)}</strong>
+            <span class="search-row-title">#${s.id} – ${escapeHtml(s.furniture_type)} ב-${escapeHtml(s.city)}</span>
             <span class="status-chip ${isActive ? "chip-active" : "chip-closed"}">${isActive ? "מעקב יומי פעיל" : "סגור"}</span>
-            <div class="muted">
-              נמצאו ${s.items_count} פריטים מאומתים | נוצר: ${escapeHtml(formatHeDate(s.created_at))}
-              ${s.last_run_at ? ` | ריצה אחרונה: ${escapeHtml(formatHeDate(s.last_run_at))}` : ""}
+            <div class="muted" style="margin-top:4px;">
+              נמצאו <strong class="mono">${s.items_count}</strong> פריטים מאומתים &nbsp;|&nbsp; נוצר: <span class="mono" dir="ltr">${escapeHtml(formatHeDate(s.created_at))}</span>
+              ${s.last_run_at ? ` &nbsp;|&nbsp; ריצה אחרונה: <span class="mono" dir="ltr">${escapeHtml(formatHeDate(s.last_run_at))}</span>` : ""}
             </div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
-            <button class="btn btn-outline btn-sm" onclick="openSearchCatalog(${s.id})">צפה בתוצאות</button>
+            <button class="btn btn-outline btn-sm" onclick="openSearchCatalog(${s.id})">צפה בגלריה</button>
             ${
               isActive
                 ? `<button class="btn btn-outline btn-sm" onclick="runDailyNow(${s.id})">הפעל סריקה יומית</button>
@@ -213,18 +267,22 @@ window.openSearchCatalog = function (searchId) {
 
 window.closeSearchWatch = async function (searchId) {
   await fetch(`/api/searches/${searchId}/close`, { method: "POST" });
+  showToast(`המעקב היומי עבור בקשה #${searchId} נעצר בהצלחה.`);
   await loadSearches();
   await loadAuditAndQuarantine();
 };
 
 window.runDailyNow = async function (searchId) {
+  showToast(`מפעיל סריקה יומית עבור בקשה #${searchId}...`);
   const res = await fetch(`/api/searches/${searchId}/run-daily`, { method: "POST" });
   const data = await res.json();
-  alert(
-    data.ok
-      ? `הסריקה היומית הושלמה: ${data.daily_run.items_approved} פריטים חדשים אושרו, ${data.daily_run.items_quarantined} נחסמו בשער.`
-      : data.message
-  );
+  if (data.ok) {
+    showToast(
+      `הסריקה הושלמה: ${data.daily_run.items_approved} פריטים חדשים אושרו, ${data.daily_run.items_quarantined} נחסמו בשער.`
+    );
+  } else {
+    showToast(data.message || "החיפוש סגור.", "error");
+  }
   await loadSearches();
   await loadCatalog();
 };
@@ -247,17 +305,18 @@ async function loadCatalog() {
   const items = await res.json();
   state.catalog = items;
   $("catalogCountBadge").textContent = items.length;
+  moveTabIndicator();
 
   const grid = $("catalogGrid");
   if (!items.length) {
     grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">
       אין פריטים התואמים לסינון הנוכחי. נסו להרחיב את טווח המרחק או העלות, או לחצו לאיפוס.
-      <div style="margin-top:12px;"><button class="btn btn-outline btn-sm" onclick="resetCatalogFilters()">איפוס סינון</button></div>
+      <div style="margin-top:14px;"><button class="btn btn-outline btn-sm" onclick="resetCatalogFilters()">איפוס סינון</button></div>
     </div>`;
     return;
   }
 
-  grid.innerHTML = items.map((item) => renderItemCard(item)).join("");
+  grid.innerHTML = items.map((item, idx) => renderItemCard(item, idx)).join("");
 }
 
 function scoreColorClass(score) {
@@ -266,20 +325,40 @@ function scoreColorClass(score) {
   return "score-low";
 }
 
-function renderItemCard(item) {
+window.toggleCardMode = function (event, itemId, mode) {
+  event.stopPropagation();
+  const item = state.catalog.find((x) => x.id === itemId);
+  if (!item) return;
+  state.cardViewMode[itemId] = mode;
+  const img = $(`img-${itemId}`);
+  if (img) {
+    img.src = mode === "staged" && item.staged_image_path ? item.staged_image_path : item.image_url;
+  }
+  const card = $(`card-${itemId}`);
+  if (card) {
+    card.querySelectorAll(".card-mode-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mode === mode);
+    });
+  }
+};
+
+function renderItemCard(item, idx = 0) {
   const hasStaged = Boolean(item.staged_image_path);
   const mode = state.cardViewMode[item.id] || (hasStaged ? "staged" : "original");
   const shownImg = mode === "staged" && hasStaged ? item.staged_image_path : item.image_url;
 
   return `
-    <article class="item-card" id="card-${item.id}">
-      <div class="item-img-wrap" onclick="openItemModal(${item.id})" title="לחץ להשוואה ופירוט ציון">
+    <article class="item-card" id="card-${item.id}" style="--card-idx:${Math.min(idx, 10)}">
+      <div class="item-img-wrap" id="imgWrap-${item.id}" onclick="openItemModal(${item.id})" title="לחץ להשוואה מלאה ופירוט ציון">
         <img src="${escapeHtml(shownImg)}" alt="${escapeHtml(item.title)}" id="img-${item.id}" onerror="handleImgError(this)">
         <span class="source-badge">${escapeHtml(item.source_site)}</span>
-        <span class="score-badge ${scoreColorClass(item.fit_score)}">התאמה: ${item.fit_score}/100</span>
+        <span class="score-badge mono ${scoreColorClass(item.fit_score)}">${item.fit_score}/100</span>
         ${
-          hasStaged && mode === "staged"
-            ? `<span class="mode-badge">הדמיה בחדר שלך</span>`
+          hasStaged
+            ? `<div class="card-mode-toggle" onclick="event.stopPropagation()">
+                 <button type="button" class="card-mode-btn ${mode === "staged" ? "active" : ""}" data-mode="staged" onclick="toggleCardMode(event, ${item.id}, 'staged')">הדמיה בחדר</button>
+                 <button type="button" class="card-mode-btn ${mode === "original" ? "active" : ""}" data-mode="original" onclick="toggleCardMode(event, ${item.id}, 'original')">מודעה</button>
+               </div>`
             : ""
         }
       </div>
@@ -287,24 +366,26 @@ function renderItemCard(item) {
       <div class="item-body">
         <h3 class="item-title">${escapeHtml(item.title)}</h3>
         <div class="meta-chips">
-          <span class="chip">📍 ${escapeHtml(item.city)} (${item.distance_km} ק"מ)</span>
-          <span class="chip">🚚 הובלה משוערת: ${item.estimated_delivery_ils} ש"ח</span>
-          <span class="chip">✨ מצב: ${escapeHtml(item.item_condition)}</span>
-          <span class="chip">📦 גודל: ${escapeHtml(item.size_class)}</span>
+          <span class="chip">${ICONS.pin}<span>${escapeHtml(item.city)} (${item.distance_km} ק"מ)</span></span>
+          <span class="chip">${ICONS.truck}<span>הובלה: ${item.estimated_delivery_ils} ש"ח</span></span>
+          <span class="chip">${ICONS.spark}<span>מצב: ${escapeHtml(item.item_condition)}</span></span>
+          <span class="chip">${ICONS.box}<span>גודל: ${escapeHtml(item.size_class)}</span></span>
         </div>
         <p class="item-desc">${escapeHtml(item.short_summary_he || item.description || "")}</p>
 
         <div class="item-actions">
           <button class="btn btn-accent" id="stageBtn-${item.id}" onclick="stageItem(${item.id})">
-            ${hasStaged ? "✨ הצג לי הדמיה של המוצר (שמור ב-Cache)" : "✨ הצג לי הדמיה של המוצר בחדר שלי"}
+            ${ICONS.spark}
+            <span>${hasStaged ? "טען הדמיה בחדר (שמורה ב-Cache)" : "הצג לי הדמיה של המוצר בחדר שלי"}</span>
           </button>
 
           <div class="item-actions-row">
             <button class="btn btn-outline btn-sm" onclick="openItemModal(${item.id})">
-              פירוט ציון והשוואה
+              סטודיו השוואה וציון
             </button>
             <a class="btn btn-outline btn-sm" href="${safeHref(item.listing_url)}" target="_blank" rel="noopener">
-              למודעה המקורית ↗
+              <span>למודעה</span>
+              ${ICONS.ext}
             </a>
           </div>
 
@@ -315,51 +396,97 @@ function renderItemCard(item) {
   `;
 }
 
+function updateCompareSlider(percent) {
+  const clamped = Math.max(0, Math.min(100, Number(percent)));
+  const clip = $("compareBeforeClip");
+  const handle = $("compareHandle");
+  if (clip) clip.style.clipPath = `inset(0 0 0 ${clamped}%)`;
+  if (handle) handle.style.left = `${clamped}%`;
+}
+
+function setModalCompareView(mode) {
+  state.modalCompareMode = mode;
+  const isSlider = mode === "slider";
+  $("compareSliderWrap").classList.toggle("hidden", !isSlider);
+  $("modalSideImages").classList.toggle("hidden", isSlider);
+  $("btnViewSlider").classList.toggle("active", isSlider);
+  $("btnViewSide").classList.toggle("active", !isSlider);
+}
+
 window.openItemModal = function (itemId) {
   const item = state.catalog.find((x) => x.id === itemId);
   if (!item) return;
   state.activeModalItemId = itemId;
 
   $("modalTitle").textContent = item.title;
-  $("modalSubtitle").textContent = `${item.source_site} | ${item.city} (${item.distance_km} ק"מ) | הובלה משוערת: ${item.estimated_delivery_ils} ש"ח`;
+  $("modalSubtitle").textContent = `${item.source_site}  |  ${item.city} (${item.distance_km} ק"מ)  |  הובלה משוערת: ${item.estimated_delivery_ils} ש"ח`;
   $("modalOrigImg").src = item.image_url;
 
   const hasStaged = Boolean(item.staged_image_path);
   $("modalRightLabel").textContent = hasStaged ? "הדמיה בחלל האמיתי שלך (שמורה ב-Cache)" : "תמונת החדר שלך (לחץ להפקת הדמיה)";
   $("modalStagedImg").src = hasStaged ? item.staged_image_path : item.room_image_path;
   $("modalOrigLink").href = item.listing_url;
-  $("modalStageBtn").textContent = hasStaged ? "✨ טען הדמיה מה-Cache" : "✨ הפק הדמיה של המוצר בחדר שלי";
+  $("modalStageBtn").innerHTML = `${ICONS.spark}<span>${hasStaged ? "טען הדמיה מה-Cache" : "הפק הדמיה של המוצר בחדר שלי"}</span>`;
+
+  if (hasStaged) {
+    $("modalViewSwitch").classList.remove("hidden");
+    $("compareBeforeImg").src = item.room_image_path;
+    $("compareAfterImg").src = item.staged_image_path;
+    $("compareRange").value = "50";
+    updateCompareSlider(50);
+    setModalCompareView("slider");
+  } else {
+    $("modalViewSwitch").classList.add("hidden");
+    $("compareSliderWrap").classList.add("hidden");
+    $("modalSideImages").classList.remove("hidden");
+  }
 
   const sb = item.score_breakdown || { style_pts: 0, distance_pts: 0, condition_pts: 0, image_pts: 0, total: item.fit_score };
+  $("modalTotalScore").textContent = `${item.fit_score} / 100`;
+
   const metrics = [
     { name: "התאמת סגנון (תהליך 1)", pts: sb.style_pts, max: 45 },
     { name: "קרבה גאוגרפית (Haversine)", pts: sb.distance_pts, max: 35 },
     { name: "מצב הפריט (חילוץ AI)", pts: sb.condition_pts, max: 15 },
     { name: "תמונה אמיתית מאומתת", pts: sb.image_pts, max: 5 },
   ];
+
+  // Render at 0% then animate smoothly to final percentage
   $("modalDssBars").innerHTML = metrics
     .map(
       (m) => `
       <div class="dss-metric">
-        <div class="row-between"><span>${m.name}</span><strong>${m.pts}/${m.max}</strong></div>
-        <div class="dss-track"><div class="dss-fill" style="width:${Math.round((m.pts / m.max) * 100)}%"></div></div>
+        <div class="row-between"><span>${m.name}</span><strong class="mono">${m.pts}/${m.max}</strong></div>
+        <div class="dss-track"><div class="dss-fill" data-target="${Math.round((m.pts / m.max) * 100)}" style="width:0%"></div></div>
       </div>`
     )
     .join("");
 
   $("itemModal").classList.remove("hidden");
+  requestAnimationFrame(() => {
+    document.querySelectorAll("#modalDssBars .dss-fill").forEach((bar) => {
+      bar.style.width = `${bar.dataset.target}%`;
+    });
+  });
 };
+
+function closeModal() {
+  $("itemModal").classList.add("hidden");
+}
 
 window.stageItem = async function (itemId) {
   const btn = $(`stageBtn-${itemId}`);
   const msg = $(`stageMsg-${itemId}`);
+  const imgWrap = $(`imgWrap-${itemId}`);
+
   if (btn) {
     btn.disabled = true;
-    btn.textContent = "מפיק הדמיה בחלל האמיתי שלך...";
+    btn.textContent = "מפיק הדמיה בחלל שלך...";
   }
+  if (imgWrap) imgWrap.classList.add("is-staging");
   if (msg) {
-    msg.style.color = "#17355e";
-    msg.textContent = "בודק Cache / מפעיל מודל תמונה (כולל שער אימות דטרמיניסטי)...";
+    msg.style.color = "#6c6359";
+    msg.textContent = "בודק Cache / מפעיל Cloudflare FLUX.2 (כולל שער אימות Pillow)...";
   }
 
   try {
@@ -372,13 +499,15 @@ window.stageItem = async function (itemId) {
     if (data.quota) renderQuota(data.quota);
 
     if (!res.ok || !data.ok) {
+      if (imgWrap) imgWrap.classList.remove("is-staging");
       if (msg) {
-        msg.style.color = "#b91c1c";
+        msg.style.color = "#a6342c";
         msg.textContent = data.error || "אירעה שגיאה בהפקת ההדמיה.";
       }
+      showToast(data.error || "שגיאה בהפקת ההדמיה.", "error");
       if (btn) {
         btn.disabled = false;
-        btn.textContent = "נסה שוב הדמיה בחדר";
+        btn.innerHTML = `${ICONS.spark}<span>נסה שוב הדמיה בחדר</span>`;
       }
       return;
     }
@@ -388,29 +517,41 @@ window.stageItem = async function (itemId) {
       item.staged_image_path = data.staged_image_url;
       state.cardViewMode[itemId] = "staged";
       const cardEl = $(`card-${itemId}`);
-      if (cardEl) cardEl.outerHTML = renderItemCard(item);
+      if (cardEl) cardEl.outerHTML = renderItemCard(item, 0);
       const newMsg = $(`stageMsg-${itemId}`);
+      const feedbackText = data.cache_hit
+        ? `נטען מיד מה-Cache (אותה תמונה בדיוק, 0 שניות, 0 עלות).`
+        : `הדמיה נוצרה ואומתה (${data.provider_used}, ${(data.duration_ms / 1000).toFixed(1)} שנ', ניסיונות חוזרים: ${data.retries_used}).`;
       if (newMsg) {
-        newMsg.style.color = "#15803d";
-        newMsg.textContent = data.cache_hit
-          ? `נטען מיד מה-Cache (אותה תמונה בדיוק, 0 שניות, 0 עלות).`
-          : `הדמיה נוצרה ואומתה (${data.provider_used}, ${(data.duration_ms / 1000).toFixed(1)} שנ', ניסיונות חוזרים: ${data.retries_used}).`;
+        newMsg.style.color = "#3e604b";
+        newMsg.textContent = feedbackText;
       }
+      showToast(feedbackText, "ok");
       if (state.activeModalItemId === itemId && !$("itemModal").classList.contains("hidden")) {
         openItemModal(itemId);
       }
     }
   } catch (err) {
+    if (imgWrap) imgWrap.classList.remove("is-staging");
     if (msg) {
-      msg.style.color = "#b91c1c";
+      msg.style.color = "#a6342c";
       msg.textContent = `שגיאת תקשורת: ${err.message}`;
     }
+    showToast(`שגיאת תקשורת: ${err.message}`, "error");
     if (btn) {
       btn.disabled = false;
-      btn.textContent = "✨ הצג לי הדמיה של המוצר בחדר שלי";
+      btn.innerHTML = `${ICONS.spark}<span>הצג לי הדמיה של המוצר בחדר שלי</span>`;
     }
   }
 };
+
+function statusPillClass(status) {
+  const s = String(status || "").toUpperCase();
+  if (s === "SUCCESS" || s === "DISPATCHED") return "log-success";
+  if (s === "FAILED" || s === "ERROR") return "log-failed";
+  if (s.includes("WARN") || s.includes("QUOTA")) return "log-warn";
+  return "log-neutral";
+}
 
 async function loadAuditAndQuarantine() {
   const [logsRes, quarRes, quotaRes, metaRes] = await Promise.all([
@@ -428,46 +569,47 @@ async function loadAuditAndQuarantine() {
   renderQuota(quota);
   $("quarantineCountBadge").textContent = quar.length;
   $("kpiQuarantined").textContent = quar.length;
+  moveTabIndicator();
 
   $("auditLogBody").innerHTML = logs.length
     ? logs
         .map(
           (l) => `
           <tr>
-            <td dir="ltr">${escapeHtml(formatHeDate(l.created_at))}</td>
-            <td dir="ltr">${escapeHtml(l.run_id)}</td>
-            <td>${escapeHtml(l.process_name)}</td>
-            <td>${escapeHtml(l.trigger_source)}</td>
-            <td><strong>${escapeHtml(l.status)}</strong></td>
-            <td>${escapeHtml(l.provider_used)} ${l.cache_hit ? "(Cache Hit)" : ""}</td>
-            <td>${l.retries_used}</td>
-            <td>${l.items_in} / ${l.items_approved} / ${l.items_quarantined}</td>
-            <td>${l.duration_ms}</td>
+            <td class="mono" dir="ltr">${escapeHtml(formatHeDate(l.created_at))}</td>
+            <td class="mono" dir="ltr">${escapeHtml(l.run_id)}</td>
+            <td><strong>${escapeHtml(l.process_name)}</strong></td>
+            <td class="mono">${escapeHtml(l.trigger_source)}</td>
+            <td><span class="log-pill ${statusPillClass(l.status)}">${escapeHtml(l.status)}</span></td>
+            <td class="mono">${escapeHtml(l.provider_used)} ${l.cache_hit ? "(Cache)" : ""}</td>
+            <td class="mono">${l.retries_used}</td>
+            <td class="mono">${l.items_in} / ${l.items_approved} / ${l.items_quarantined}</td>
+            <td class="mono">${l.duration_ms}</td>
             <td>${escapeHtml(l.details)}</td>
           </tr>`
         )
         .join("")
-    : `<tr><td colspan="10" style="text-align:center;">אין רשומות לוג עדיין.</td></tr>`;
+    : `<tr><td colspan="10" style="text-align:center;color:#6c6359;">אין רשומות לוג עדיין.</td></tr>`;
 
   $("quarantineBody").innerHTML = quar.length
     ? quar
         .map(
           (q) => `
           <tr>
-            <td dir="ltr">${escapeHtml(formatHeDate(q.created_at))}</td>
-            <td>${escapeHtml(q.process_name)}</td>
+            <td class="mono" dir="ltr">${escapeHtml(formatHeDate(q.created_at))}</td>
+            <td><strong>${escapeHtml(q.process_name)}</strong></td>
             <td>${escapeHtml(q.source_site)}</td>
             <td>${escapeHtml(q.title)}</td>
-            <td style="color:#b91c1c;font-weight:600;">${escapeHtml(q.rejection_reason)}</td>
+            <td style="color:#a6342c;font-weight:600;">${escapeHtml(q.rejection_reason)}</td>
             <td dir="ltr">${
               safeHref(q.listing_url) !== "#"
-                ? `<a href="${safeHref(q.listing_url)}" target="_blank" rel="noopener">קישור</a>`
+                ? `<a href="${safeHref(q.listing_url)}" target="_blank" rel="noopener" style="color:#b85233;font-weight:600;">קישור</a>`
                 : "–"
             }</td>
           </tr>`
         )
         .join("")
-    : `<tr><td colspan="6" style="text-align:center;">אין חריגים שנחסמו עדיין.</td></tr>`;
+    : `<tr><td colspan="6" style="text-align:center;color:#6c6359;">אין חריגים שנחסמו עדיין.</td></tr>`;
 }
 
 function animateProgress(activeIdx) {
@@ -481,6 +623,22 @@ function animateProgress(activeIdx) {
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
+  // Subtle topbar scroll shadow
+  const topbar = document.querySelector(".topbar");
+  window.addEventListener(
+    "scroll",
+    () => {
+      topbar?.classList.toggle("scrolled", window.scrollY > 10);
+    },
+    { passive: true }
+  );
+
+  // Recalculate sliding tab pill on resize & font load
+  window.addEventListener("resize", moveTabIndicator);
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(moveTabIndicator);
+  }
+
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
@@ -488,13 +646,21 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupImagePreview("inspirationImage", "inspPreviewWrap", "inspDropzone");
   setupImagePreview("roomImage", "roomPreviewWrap", "roomDropzone");
 
-  $("modalCloseBtn").addEventListener("click", () => $("itemModal").classList.add("hidden"));
+  $("modalCloseBtn").addEventListener("click", closeModal);
   $("itemModal").addEventListener("click", (e) => {
-    if (e.target.id === "itemModal") $("itemModal").classList.add("hidden");
+    if (e.target.id === "itemModal") closeModal();
   });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("itemModal").classList.contains("hidden")) closeModal();
+  });
+
   $("modalStageBtn").addEventListener("click", () => {
     if (state.activeModalItemId) stageItem(state.activeModalItemId);
   });
+
+  $("compareRange").addEventListener("input", (e) => updateCompareSlider(e.target.value));
+  $("btnViewSlider").addEventListener("click", () => setModalCompareView("slider"));
+  $("btnViewSide").addEventListener("click", () => setModalCompareView("side"));
 
   $("filterMaxDistance").addEventListener("input", (e) => {
     $("distValLabel").textContent = `${e.target.value} ק"מ`;
@@ -536,7 +702,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const btn = $("submitSearchBtn");
     const msg = $("searchStatusMsg");
     btn.disabled = true;
-    msg.style.color = "#17355e";
+    msg.style.color = "#6c6359";
     msg.textContent = "מריץ את הצינור האוטומטי...";
 
     animateProgress(1);
@@ -552,19 +718,22 @@ document.addEventListener("DOMContentLoaded", async () => {
 
       if (!res.ok) {
         $("pipelineProgress").classList.add("hidden");
-        msg.style.color = "#b91c1c";
+        msg.style.color = "#a6342c";
         msg.textContent = data.detail || "שגיאה ביצירת החיפוש.";
+        showToast(data.detail || "שגיאה ביצירת החיפוש.", "error");
         btn.disabled = false;
         return;
       }
 
-      animateProgress(5); // all 4 steps done!
-      msg.style.color = "#15803d";
+      animateProgress(5);
+      msg.style.color = "#3e604b";
       const approved = data.enrich_summary ? data.enrich_summary.items_approved : null;
-      msg.textContent =
+      const doneMsg =
         data.pipeline_mode === "make_webhook"
           ? `בקשה #${data.search_id} נשלחה ל-Make בהצלחה! התוצאות יופיעו אוטומטית בגלריה.`
-          : `בקשה #${data.search_id} הושלמה (${approved ?? 0} פריטים מאומתים). עובר לתוצאות...`;
+          : `בקשה #${data.search_id} הושלמה (${approved ?? 0} פריטים מאומתים). עובר לגלריה...`;
+      msg.textContent = doneMsg;
+      showToast(doneMsg, "ok");
 
       await loadSearches();
       $("filterSearchId").value = String(data.search_id);
@@ -575,8 +744,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       clearTimeout(t1);
       clearTimeout(t2);
       $("pipelineProgress").classList.add("hidden");
-      msg.style.color = "#b91c1c";
+      msg.style.color = "#a6342c";
       msg.textContent = `שגיאה: ${err.message}`;
+      showToast(`שגיאה: ${err.message}`, "error");
     } finally {
       btn.disabled = false;
     }
@@ -586,6 +756,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   await loadSearches();
   await loadCatalog();
   await loadAuditAndQuarantine();
+  requestAnimationFrame(moveTabIndicator);
 
   const params = new URLSearchParams(window.location.search);
   const urlSid = params.get("search_id");
