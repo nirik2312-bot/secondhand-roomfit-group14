@@ -6,6 +6,10 @@ const state = {
   activeModalItemId: null,
   activeTab: "search",
   isSwitching: false,
+  pendingMakeSearchId: null,
+  makePollTimer: null,
+  stagingInFlight: new Set(),
+  dailyInFlight: new Set(),
 };
 
 const $ = (id) => document.getElementById(id);
@@ -163,6 +167,14 @@ function switchTab(tabName) {
   if (!nextPanel) return;
 
   state.activeTab = tabName;
+  if (window.history && window.history.replaceState) {
+    const curPath = window.location.pathname.replace(/\/+$/, "") || "/";
+    if (tabName === "audit" && curPath !== "/admin") {
+      window.history.replaceState(null, "", "/admin");
+    } else if (tabName !== "audit" && curPath === "/admin") {
+      window.history.replaceState(null, "", "/");
+    }
+  }
 
   document.querySelectorAll(".tab-btn").forEach((b) => {
     const isAct = b.dataset.tab === tabName;
@@ -196,8 +208,13 @@ window.switchTab = switchTab;
 function renderQuota(q) {
   if (!q) return;
   const pill = $("quotaPill");
-  $("quotaPillValue").textContent = `${q.remaining} / ${q.monthly_limit}`;
-  pill.classList.toggle("warning", Boolean(q.alert_active));
+  const limit = q.daily_limit ?? 112;
+  const used = q.images_used ?? 0;
+  if (pill) {
+    $("quotaPillValue").textContent = `${q.remaining} / ${limit}`;
+    pill.title = `נותרו ~${q.neurons_remaining ?? 0} מתוך ${q.daily_neurons_limit ?? 10000} Neurons להיום (מתאפס ב-00:00 UTC / 02:00 שעון ישראל)`;
+    pill.classList.toggle("warning", Boolean(q.alert_active));
+  }
 
   const banner = $("quotaAlertBanner");
   if (q.alert_active) {
@@ -207,7 +224,7 @@ function renderQuota(q) {
     banner.classList.add("hidden");
   }
 
-  $("kpiGeminiUsed").textContent = q.gemini_used;
+  $("kpiGeminiUsed").textContent = used;
   $("kpiRemaining").textContent = q.remaining;
   $("kpiCacheHits").textContent = q.cache_hits_saved;
 }
@@ -280,6 +297,7 @@ function setupImagePreview(inputId, wrapId, zoneId) {
     const url = URL.createObjectURL(file);
     wrap.innerHTML = `<img src="${url}" alt="תצוגה מקדימה">`;
     zone.classList.add("has-file");
+    zone.classList.remove("missing-error");
   }
 
   input.addEventListener("change", (e) => applyFile(e.target.files?.[0]));
@@ -321,7 +339,7 @@ async function loadSearches() {
 
   const list = $("searchesList");
   if (!rows.length) {
-    list.innerHTML = `<div class="empty-state" style="margin-top:16px;">עדיין אין בקשות חיפוש. מלאו את הטופס למעלה כדי להפעיל את הצינור האוטומטי.</div>`;
+    list.innerHTML = `<div class="empty-state" style="margin-top:16px;">עדיין אין בקשות חיפוש. מלאו את הטופס למעלה כדי להתחיל.</div>`;
     return;
   }
 
@@ -334,15 +352,15 @@ async function loadSearches() {
             <span class="search-row-title">#${s.id} – ${escapeHtml(s.furniture_type)} ב-${escapeHtml(s.city)}</span>
             <span class="status-chip ${isActive ? "chip-active" : "chip-closed"}">${isActive ? "מעקב יומי פעיל" : "סגור"}</span>
             <div class="section-sub-sm" style="margin-top:4px;">
-              נמצאו <strong class="num">${s.items_count}</strong> פריטים מאומתים · נוצר: <span class="num" dir="ltr">${escapeHtml(formatHeDate(s.created_at))}</span>
-              ${s.last_run_at ? ` · ריצה אחרונה: <span class="num" dir="ltr">${escapeHtml(formatHeDate(s.last_run_at))}</span>` : ""}
+              נמצאו <strong class="num">${s.items_count}</strong> פריטים מתאימים · נפתח: <span class="num" dir="ltr">${escapeHtml(formatHeDate(s.created_at))}</span>
+              ${s.last_run_at ? ` · בדיקה אחרונה: <span class="num" dir="ltr">${escapeHtml(formatHeDate(s.last_run_at))}</span>` : ""}
             </div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn btn-soft btn-sm" onclick="openSearchCatalog(${s.id})">צפה בגלריה</button>
             ${
               isActive
-                ? `<button class="btn btn-soft btn-sm" onclick="runDailyNow(${s.id})">הפעל סריקה יומית</button>
+                ? `<button class="btn btn-soft btn-sm" id="dailyBtn-${s.id}" onclick="runDailyNow(${s.id})">בדוק שוב עכשיו</button>
                    <button class="btn btn-danger-soft btn-sm" onclick="closeSearchWatch(${s.id})">מצאתי – עצור מעקב</button>`
                 : ""
             }
@@ -366,18 +384,35 @@ window.closeSearchWatch = async function (searchId) {
 };
 
 window.runDailyNow = async function (searchId) {
-  showToast(`מפעיל סריקה יומית עבור בקשה #${searchId}...`);
-  const res = await apiFetch(`/api/searches/${searchId}/run-daily`, { method: "POST" });
-  const data = await res.json();
-  if (data.ok) {
-    showToast(
-      `הסריקה הושלמה: ${data.daily_run.items_approved} פריטים חדשים אושרו, ${data.daily_run.items_quarantined} נחסמו בשער.`
-    );
-  } else {
-    showToast(data.message || "החיפוש סגור.", "error");
+  if (state.dailyInFlight.has(searchId)) return;
+  state.dailyInFlight.add(searchId);
+  const btn = $(`dailyBtn-${searchId}`);
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "בודק...";
   }
-  await loadSearches();
-  await loadCatalog();
+  showToast("בודק אם עלו מודעות חדשות...");
+  try {
+    const res = await apiFetch(`/api/searches/${searchId}/run-daily`, { method: "POST" });
+    const data = await res.json();
+    if (data.ok) {
+      showToast(
+        data.daily_run.items_approved > 0
+          ? `נמצאו ${data.daily_run.items_approved} פריטים חדשים!`
+          : "נבדק – לא עלו כרגע מודעות חדשות."
+      );
+    } else {
+      showToast(data.message || "החיפוש סגור.", "error");
+    }
+    await loadSearches();
+    await loadCatalog();
+  } finally {
+    state.dailyInFlight.delete(searchId);
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "בדוק שוב עכשיו";
+    }
+  }
 };
 
 async function loadCatalog() {
@@ -385,13 +420,11 @@ async function loadCatalog() {
   const sid = $("filterSearchId").value;
   const site = $("filterSite").value;
   const maxDist = $("filterMaxDistance").value;
-  const maxCost = $("filterMaxCost").value;
   const sortBy = $("sortBy").value;
 
   if (sid) params.set("search_id", sid);
   if (site && site !== "הכול") params.set("site", site);
-  params.set("max_distance_km", maxDist);
-  params.set("max_cost_ils", maxCost);
+  if (Number(maxDist) < 400) params.set("max_distance_km", maxDist);
   params.set("sort_by", sortBy);
 
   const res = await apiFetch(`/api/catalog?${params.toString()}`);
@@ -402,21 +435,44 @@ async function loadCatalog() {
 
   const grid = $("catalogGrid");
   if (!items.length) {
+    const isWaitingForMake =
+      state.pendingMakeSearchId && (!sid || String(sid) === String(state.pendingMakeSearchId));
+    if (isWaitingForMake) {
+      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">
+        <strong>מחפש כרגע מודעות מתאימות באגורה ולמסירה...</strong>
+        <p class="section-sub-sm" style="margin-top:8px;">
+          התוצאות יופיעו כאן אוטומטית מיד עם סיום הסריקה (אין צורך לרענן).
+        </p>
+      </div>`;
+      return;
+    }
+    if (!state.searches.length) {
+      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">
+        <strong>הגלריה שלך עדיין ריקה.</strong>
+        <p class="section-sub-sm" style="margin-top:8px;">
+          צרו חיפוש ראשון עם תמונת השראה וצילום של החדר כדי לגלות רהיטים מתאימים ולהדמות אותם בבית.
+        </p>
+        <div style="margin-top:16px;">
+          <button class="btn btn-terracotta btn-sm" onclick="goStartSearch(event)">התחל חיפוש חדש</button>
+        </div>
+      </div>`;
+      return;
+    }
     const selectedSearch = sid ? state.searches.find((s) => String(s.id) === String(sid)) : null;
     const isZeroInSearch = selectedSearch && Number(selectedSearch.items_count) === 0;
+    const distNote = Number(maxDist) >= 400 ? "כל הארץ" : `עד ${escapeHtml(maxDist)} ק"מ`;
     grid.innerHTML = isZeroInSearch
       ? `<div class="empty-state" style="grid-column:1/-1;">
            <strong>לא נמצאו כרגע מודעות מתאימות ל-${escapeHtml(selectedSearch.furniture_type)}.</strong>
            <p class="section-sub-sm" style="margin-top:8px;">
-             מודעות לא רלוונטיות מקטגוריות אחרות נחסמו אוטומטית בשער האימות. הבקשה נשארת במעקב יומי אוטומטי ב-20:00 ותתעדכן מיד כשתעלה מודעה מתאימה.
+             מודעות לא רלוונטיות סוננו אוטומטית. הבקשה נשארת במעקב יומי ב-20:00 ותתעדכן מיד כשתעלה מודעה מתאימה.
            </p>
            <div style="margin-top:16px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
              <button class="btn btn-soft btn-sm" onclick="resetCatalogFilters()">הצג את כל הבקשות</button>
-             <button class="btn btn-ghost btn-sm" onclick="switchTab('audit')">בדוק מה נחסם ב-Quarantine</button>
            </div>
          </div>`
       : `<div class="empty-state" style="grid-column:1/-1;">
-           <strong>הסינון הנוכחי (מרחק מקסימלי: ${escapeHtml(maxDist)} ק"מ / הובלה עד ${Number(maxCost).toLocaleString("he-IL")} ש"ח) מסתיר תוצאות קיימות.</strong>
+           <strong>הסינון הנוכחי (${distNote}) מסתיר תוצאות קיימות.</strong>
            <div style="margin-top:16px;"><button class="btn btn-terracotta btn-sm" onclick="resetCatalogFilters()">איפוס סינון והצגת כל התוצאות</button></div>
          </div>`;
     return;
@@ -458,7 +514,7 @@ function renderItemCard(item, idx = 0) {
       <div class="item-img-wrap" id="imgWrap-${item.id}" onclick="openItemModal(${item.id})" title="לחץ להשוואה ופירוט ציון">
         <img src="${escapeHtml(shownImg)}" alt="${escapeHtml(item.title)}" id="img-${item.id}" onerror="handleImgError(this)">
         <span class="source-badge">${escapeHtml(item.source_site)}</span>
-        <span class="score-badge num ${scoreColorClass(item.fit_score)}">${item.fit_score}/100</span>
+        <span class="score-badge num ${scoreColorClass(item.fit_score)}" dir="ltr">${item.fit_score}/100</span>
         ${
           hasStaged
             ? `<div class="card-mode-toggle" onclick="event.stopPropagation()">
@@ -473,15 +529,16 @@ function renderItemCard(item, idx = 0) {
         <h3 class="item-title">${escapeHtml(item.title)}</h3>
         <div class="meta-list">
           <span class="chip">${escapeHtml(item.city)} · ${item.distance_km} ק"מ</span>
-          <span class="chip">הובלה משוערת: ${item.estimated_delivery_ils} ש"ח</span>
           <span class="chip">מצב: ${escapeHtml(item.item_condition)}</span>
           <span class="chip">גודל: ${escapeHtml(item.size_class)}</span>
+          ${item.dimensions_text ? `<span class="chip chip-spec">מידות: ${escapeHtml(item.dimensions_text)}</span>` : ""}
+          ${item.pickup_details ? `<span class="chip chip-spec">${escapeHtml(item.pickup_details)}</span>` : ""}
         </div>
         <p class="item-desc">${escapeHtml(item.short_summary_he || item.description || "")}</p>
 
         <div class="item-actions">
           <button class="btn btn-terracotta" id="stageBtn-${item.id}" onclick="stageItem(${item.id})">
-            ${hasStaged ? "הצג הדמיה מה-Cache" : "הצג לי הדמיה של המוצר בחדר שלי"}
+            ${hasStaged ? "צפה בהדמיה בחדר שלך" : "הצג לי הדמיה של המוצר בחדר שלי"}
           </button>
 
           <div class="item-actions-row">
@@ -522,19 +579,31 @@ window.openItemModal = function (itemId) {
   state.activeModalItemId = itemId;
 
   $("modalTitle").textContent = item.title;
-  $("modalSubtitle").textContent = `${item.source_site} · ${item.city} (${item.distance_km} ק"מ) · הובלה משוערת: ${item.estimated_delivery_ils} ש"ח`;
+  $("modalSubtitle").textContent = `${item.source_site} · ${item.city} (${item.distance_km} ק"מ)`;
   $("modalOrigImg").src = item.image_url;
 
   const hasStaged = Boolean(item.staged_image_path);
-  $("modalRightLabel").textContent = hasStaged ? "הדמיה בחדר שלך (שמורה ב-Cache)" : "תמונת החדר שלך";
+  $("modalRightLabel").textContent = hasStaged ? "הדמיה בחדר שלך" : "תמונת החדר שלך";
   $("modalStagedImg").src = hasStaged ? item.staged_image_path : item.room_image_path;
   $("modalOrigLink").href = item.listing_url;
-  $("modalStageBtn").textContent = hasStaged ? "טען הדמיה מה-Cache" : "הפק הדמיה של המוצר בחדר שלי";
+  const mStageBtn = $("modalStageBtn");
+  mStageBtn.dataset.mode = hasStaged ? "download" : "stage";
+  mStageBtn.textContent = hasStaged ? "הורד תמונת הדמיה" : "הצג לי הדמיה של המוצר בחדר שלי";
 
   if (hasStaged) {
     $("modalViewSwitch").classList.remove("hidden");
-    $("compareBeforeImg").src = item.room_image_path;
-    $("compareAfterImg").src = item.staged_image_path;
+    const beforeImg = $("compareBeforeImg");
+    const afterImg = $("compareAfterImg");
+    const stageEl = $("compareStage");
+    if (stageEl) stageEl.style.aspectRatio = "16 / 10";
+    beforeImg.onload = () => {
+      if (stageEl && beforeImg.naturalWidth && beforeImg.naturalHeight) {
+        const ratio = Math.max(0.75, Math.min(1.75, beforeImg.naturalWidth / beforeImg.naturalHeight));
+        stageEl.style.aspectRatio = `${ratio.toFixed(3)}`;
+      }
+    };
+    beforeImg.src = item.room_image_path;
+    afterImg.src = item.staged_image_path;
     $("compareRange").value = "50";
     updateCompareSlider(50);
     setModalCompareView("slider");
@@ -544,6 +613,23 @@ window.openItemModal = function (itemId) {
     $("modalSideImages").classList.remove("hidden");
   }
 
+  const specChips = [];
+  if (item.dimensions_text) specChips.push(`<span class="chip chip-spec">מידות: ${escapeHtml(item.dimensions_text)}</span>`);
+  if (item.pickup_details) specChips.push(`<span class="chip chip-spec">${escapeHtml(item.pickup_details)}</span>`);
+  if (item.item_condition && item.item_condition !== "לא צוין") specChips.push(`<span class="chip">מצב: ${escapeHtml(item.item_condition)}</span>`);
+  if (item.size_class) specChips.push(`<span class="chip">גודל: ${escapeHtml(item.size_class)}</span>`);
+  const specDesc = (item.short_summary_he || item.description || "").trim();
+  const specsBox = $("modalSpecsBox");
+  if (specsBox) {
+    if (specChips.length || specDesc) {
+      $("modalSpecsChips").innerHTML = specChips.join("");
+      $("modalSpecsDesc").textContent = specDesc;
+      specsBox.classList.remove("hidden");
+    } else {
+      specsBox.classList.add("hidden");
+    }
+  }
+
   const sb = item.score_breakdown || { color_pts: 0, shape_pts: 0, material_pts: 0, image_pts: 0, total: item.fit_score };
   $("modalTotalScore").textContent = `${item.fit_score} / 100`;
 
@@ -551,20 +637,21 @@ window.openItemModal = function (itemId) {
     { name: "התאמת צבע וגוון לתמונת ההשראה", pts: sb.color_pts ?? 0, max: 35 },
     { name: "התאמת צורה ופרופורציות", pts: sb.shape_pts ?? 0, max: 35 },
     { name: "התאמת חומר וסגנון עיצובי", pts: sb.material_pts ?? 0, max: 25 },
-    { name: "תמונה אמיתית מאומתת", pts: sb.image_pts ?? 0, max: 5 },
+    { name: "איכות ותקינות התמונה", pts: sb.image_pts ?? 0, max: 5 },
   ];
 
   $("modalDssBars").innerHTML = metrics
     .map(
       (m) => `
       <div class="dss-metric">
-        <div class="dss-metric-row"><span>${m.name}</span><strong class="num">${m.pts}/${m.max}</strong></div>
+        <div class="dss-metric-row"><span>${m.name}</span><strong class="num" dir="ltr">${m.pts}/${m.max}</strong></div>
         <div class="dss-track"><div class="dss-fill" data-target="${Math.round((m.pts / m.max) * 100)}" style="width:0%"></div></div>
       </div>`
     )
     .join("");
 
   $("itemModal").classList.remove("hidden");
+  document.body.style.overflow = "hidden";
   requestAnimationFrame(() => {
     document.querySelectorAll("#modalDssBars .dss-fill").forEach((bar) => {
       bar.style.width = `${bar.dataset.target}%`;
@@ -574,21 +661,30 @@ window.openItemModal = function (itemId) {
 
 function closeModal() {
   $("itemModal").classList.add("hidden");
+  document.body.style.overflow = "";
 }
 
 window.stageItem = async function (itemId) {
+  if (state.stagingInFlight.has(itemId)) return;
+  state.stagingInFlight.add(itemId);
+
   const btn = $(`stageBtn-${itemId}`);
   const msg = $(`stageMsg-${itemId}`);
   const imgWrap = $(`imgWrap-${itemId}`);
+  const mBtn = state.activeModalItemId === itemId ? $("modalStageBtn") : null;
 
   if (btn) {
     btn.disabled = true;
-    btn.textContent = "מפיק הדמיה בחדר שלך...";
+    btn.textContent = "מכין הדמיה בחדר שלך...";
+  }
+  if (mBtn && mBtn.dataset.mode !== "download") {
+    mBtn.disabled = true;
+    mBtn.textContent = "מכין הדמיה בחדר שלך...";
   }
   if (imgWrap) imgWrap.classList.add("is-staging");
   if (msg) {
-    msg.style.color = "#6e6e73";
-    msg.textContent = "בודק Cache / מפעיל מודל הדמיה + שער אימות...";
+    msg.style.color = "#6a5f54";
+    msg.textContent = "מעצב את הרהיט בתוך החדר שלך, רק כמה שניות...";
   }
 
   try {
@@ -609,7 +705,11 @@ window.stageItem = async function (itemId) {
       showToast(data.error || "שגיאה בהפקת ההדמיה.", "error");
       if (btn) {
         btn.disabled = false;
-        btn.textContent = "נסה שוב הדמיה בחדר";
+        btn.textContent = "נסה שוב";
+      }
+      if (mBtn && mBtn.dataset.mode !== "download") {
+        mBtn.disabled = false;
+        mBtn.textContent = "נסה שוב";
       }
       return;
     }
@@ -622,8 +722,8 @@ window.stageItem = async function (itemId) {
       if (cardEl) cardEl.outerHTML = renderItemCard(item, 0);
       const newMsg = $(`stageMsg-${itemId}`);
       const feedbackText = data.cache_hit
-        ? `נטען מיד מה-Cache (אותה תמונה בדיוק, 0 שניות, 0 עלות).`
-        : `הדמיה נוצרה ואומתה (${data.provider_used}, ${(data.duration_ms / 1000).toFixed(1)} שנ', ניסיונות חוזרים: ${data.retries_used}).`;
+        ? "ההדמיה השמורה שלך נטענה מיד."
+        : "ההדמיה שלך מוכנה – לחצו על התמונה להשוואת לפני ואחרי.";
       if (newMsg) {
         newMsg.style.color = "#1d7f3c";
         newMsg.textContent = feedbackText;
@@ -644,6 +744,13 @@ window.stageItem = async function (itemId) {
       btn.disabled = false;
       btn.textContent = "הצג לי הדמיה של המוצר בחדר שלי";
     }
+    if (mBtn && mBtn.dataset.mode !== "download") {
+      mBtn.disabled = false;
+      mBtn.textContent = "הצג לי הדמיה של המוצר בחדר שלי";
+    }
+  } finally {
+    state.stagingInFlight.delete(itemId);
+    if (mBtn) mBtn.disabled = false;
   }
 };
 
@@ -715,6 +822,38 @@ async function loadAuditAndQuarantine() {
     : `<tr><td colspan="6" style="text-align:center;color:#6e6e73;">אין חריגים שנחסמו עדיין.</td></tr>`;
 }
 
+function startMakeResultPolling(searchId) {
+  if (state.makePollTimer) clearInterval(state.makePollTimer);
+  state.pendingMakeSearchId = searchId;
+  let attempts = 0;
+  state.makePollTimer = setInterval(async () => {
+    attempts += 1;
+    try {
+      const res = await apiFetch(`/api/catalog?search_id=${searchId}`);
+      const items = await res.json();
+      if (Array.isArray(items) && items.length > 0) {
+        clearInterval(state.makePollTimer);
+        state.makePollTimer = null;
+        state.pendingMakeSearchId = null;
+        await loadSearches();
+        await loadCatalog();
+        await loadAuditAndQuarantine();
+        showToast(`החיפוש הושלם – נמצאו ${items.length} פריטים מתאימים!`, "ok");
+        return;
+      }
+    } catch {
+      // keep polling quietly
+    }
+    if (attempts >= 15) {
+      clearInterval(state.makePollTimer);
+      state.makePollTimer = null;
+      state.pendingMakeSearchId = null;
+      await loadSearches();
+      await loadCatalog();
+    }
+  }, 4000);
+}
+
 function animateProgress(activeIdx) {
   $("pipelineProgress").classList.remove("hidden");
   for (let i = 1; i <= 4; i++) {
@@ -762,8 +901,30 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (e.key === "Escape" && !$("itemModal").classList.contains("hidden")) closeModal();
   });
 
-  $("modalStageBtn").addEventListener("click", () => {
-    if (state.activeModalItemId) stageItem(state.activeModalItemId);
+  $("modalStageBtn").addEventListener("click", async () => {
+    if (!state.activeModalItemId) return;
+    if ($("modalStageBtn").dataset.mode === "download") {
+      const item = state.catalog.find((x) => x.id === state.activeModalItemId);
+      if (item && item.staged_image_path) {
+        const filename = `roomfit_item_${item.id}.png`;
+        try {
+          const resp = await fetch(item.staged_image_path);
+          const blob = await resp.blob();
+          const blobUrl = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = blobUrl;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
+        } catch {
+          window.open(item.staged_image_path, "_blank", "noopener");
+        }
+      }
+      return;
+    }
+    stageItem(state.activeModalItemId);
   });
 
   $("compareRange").addEventListener("input", (e) => updateCompareSlider(e.target.value));
@@ -771,11 +932,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("btnViewSide").addEventListener("click", () => setModalCompareView("side"));
 
   $("filterMaxDistance").addEventListener("input", (e) => {
-    $("distValLabel").textContent = `${e.target.value} ק"מ`;
-    loadCatalog();
-  });
-  $("filterMaxCost").addEventListener("input", (e) => {
-    $("costValLabel").textContent = `${Number(e.target.value).toLocaleString("he-IL")} ש"ח`;
+    const val = Number(e.target.value);
+    $("distValLabel").textContent = val >= 400 ? "כל הארץ" : `${val} ק"מ`;
     loadCatalog();
   });
   ["filterSearchId", "filterSite", "sortBy"].forEach((id) => {
@@ -785,10 +943,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   window.resetCatalogFilters = function () {
     $("filterSearchId").value = "";
     $("filterSite").value = "הכול";
-    $("filterMaxDistance").value = "250";
-    $("distValLabel").textContent = '250 ק"מ';
-    $("filterMaxCost").value = "1000";
-    $("costValLabel").textContent = '1,000 ש"ח';
+    $("filterMaxDistance").value = "400";
+    $("distValLabel").textContent = "כל הארץ";
     $("sortBy").value = "fit_score";
     loadCatalog();
   };
@@ -807,11 +963,26 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   $("searchForm").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const inspFile = $("inspirationImage").files?.[0];
+    const roomFile = $("roomImage").files?.[0];
+    $("inspDropzone").classList.toggle("missing-error", !inspFile);
+    $("roomDropzone").classList.toggle("missing-error", !roomFile);
+    if (!inspFile || !roomFile) {
+      const missingText = !inspFile && !roomFile
+        ? "יש להעלות גם תמונת השראה וגם צילום של החדר כדי להתחיל."
+        : !inspFile
+          ? "חסרה תמונת השראה לסגנון – העלו תמונה והמשיכו."
+          : "חסר צילום של החדר האמיתי בבית – העלו תמונה והמשיכו.";
+      showToast(missingText, "error");
+      const firstMissing = !inspFile ? $("inspDropzone") : $("roomDropzone");
+      firstMissing.scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
     const btn = $("submitSearchBtn");
     const msg = $("searchStatusMsg");
     btn.disabled = true;
-    msg.style.color = "#6e6e73";
-    msg.textContent = "מריץ את הצינור האוטומטי...";
+    msg.style.color = "#6a5f54";
+    msg.textContent = "מחפש עבורך את הרהיטים הכי מתאימים...";
 
     animateProgress(1);
     const t1 = setTimeout(() => animateProgress(2), 1800);
@@ -838,13 +1009,16 @@ document.addEventListener("DOMContentLoaded", async () => {
       const approved = data.enrich_summary ? data.enrich_summary.items_approved : null;
       const doneMsg =
         data.pipeline_mode === "make_webhook"
-          ? `בקשה #${data.search_id} נשלחה ל-Make בהצלחה! התוצאות יופיעו אוטומטית בגלריה.`
-          : `בקשה #${data.search_id} הושלמה (${approved ?? 0} פריטים מאומתים). עובר לגלריה...`;
+          ? "החיפוש יצא לדרך – התוצאות יופיעו אוטומטית בגלריה בעוד רגע."
+          : `החיפוש הושלם (${approved ?? 0} פריטים מתאימים). עובר לגלריה...`;
       msg.textContent = doneMsg;
       showToast(doneMsg, "ok");
 
       await loadSearches();
       $("filterSearchId").value = String(data.search_id);
+      if (data.pipeline_mode === "make_webhook") {
+        startMakeResultPolling(data.search_id);
+      }
       await loadCatalog();
       await loadAuditAndQuarantine();
       setTimeout(() => switchTab("catalog"), 700);

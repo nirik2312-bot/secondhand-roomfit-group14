@@ -7,10 +7,10 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Heebo:wght@300;400;500;600;700&family=Rubik:wght@300;400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles.css?v=20261219g">
 </head>
 <body>
-  <!-- Dynamic Quota Alert Banner (shown automatically when remaining <= 100) -->
+  <!-- Dynamic Daily Quota Alert Banner (shown automatically when <= 5 daily stagings remain) -->
   <div id="quotaAlertBanner" class="quota-banner hidden" role="alert">
     <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <circle cx="12" cy="12" r="10"/>
@@ -70,7 +70,7 @@
               <span>עוד לפני שהרהיט מגיע.</span>
             </h1>
             <p class="hero-sub">
-              חיפוש אוטומטי באגורה ולמסירה, חישוב מרחק והובלה מדויק, והדמיה ריאליסטית של כל פריט בתוך החדר האמיתי שלך.
+              חיפוש אוטומטי באגורה ולמסירה, התאמה חזותית לתמונת ההשראה והדמיה ריאליסטית של כל פריט בתוך החדר האמיתי שלך.
             </p>
             <div class="hero-actions">
               <a href="#studioFormSection" class="btn btn-walnut btn-lg" onclick="scrollToStudio(event)">
@@ -98,7 +98,7 @@
             <div class="editorial-copy reveal">
               <h2 class="editorial-title">שלושה שלבים שקטים.<br><span>פריט אחד שמתאים לחלל שלך.</span></h2>
               <p class="editorial-lead">
-                במקום לרענן לוחות יד שנייה כל ערב ולנחש איך ספה או כורסה ישבו בסלון – הצינור האוטומטי עושה את העבודה מאחורי הקלעים ומשאיר לכם רק לבחור.
+                במקום לרענן לוחות יד שנייה כל ערב ולנחש איך ספה או כורסה ישבו בסלון – המערכת עושה את העבודה מאחורי הקלעים ומשאירה לכם רק לבחור.
               </p>
 
               <div class="story-steps">
@@ -113,8 +113,8 @@
                 <div class="story-step">
                   <span class="story-num num">02</span>
                   <div>
-                    <h3>אימות קשיח, מרחק והובלה</h3>
-                    <p>סינון אוטומטי של כפילויות ודומיינים זרים, חילוץ מצב וגודל הפריט, חישוב מרחק Haversine ועלות הובלה משוערת.</p>
+                    <h3>סינון מדויק וחישוב מרחק</h3>
+                    <p>השוואה חזותית לתמונת ההשראה, סינון מודעות לא רלוונטיות וכפילויות, וחישוב מרחק מדויק מעיר היעד.</p>
                   </div>
                 </div>
 
@@ -122,7 +122,7 @@
                   <span class="story-num num">03</span>
                   <div>
                     <h3>הדמיה אמיתית בתוך הבית</h3>
-                    <p>בלחיצה אחת הרהיט משתלב בתוך צילום החדר שלכם עם תאורה וצל טבעיים, השוואת לפני/אחרי ושמירה מיידית ב-Cache.</p>
+                    <p>בלחיצה אחת הרהיט משתלב בתוך צילום החדר שלכם עם תאורה וצל טבעיים, השוואת לפני/אחרי ושמירה לצפייה חוזרת מיידית.</p>
                   </div>
                 </div>
               </div>
@@ -146,7 +146,7 @@
         <div class="wrap">
           <div class="section-intro centered reveal">
             <h2 class="section-headline">הגדירו את הרהיט לבית שלכם.</h2>
-            <p class="section-sub">ממלאים פעם אחת – המערכת מפעילה את הצינור מיד וממשיכה לחפש עבורכם בכל ערב.</p>
+            <p class="section-sub">ממלאים פעם אחת – המערכת מתחילה לחפש מיד וממשיכה לעקוב עבורכם בכל ערב.</p>
           </div>
 
           <div class="surface-sheet studio-sheet reveal">
@@ -163,11 +163,6 @@
                 </div>
 
                 <div class="field">
-                  <label for="maxCost">תקציב הובלה (ש"ח)</label>
-                  <input type="number" id="maxCost" name="max_cost_ils" value="450" min="0" max="5000" step="50">
-                </div>
-
-                <div class="field">
                   <label for="userEmail">מייל להתראה יומית (אופציונלי)</label>
                   <input type="email" id="userEmail" name="user_email" placeholder="example@post.bgu.ac.il" dir="ltr">
                 </div>
@@ -175,7 +170,7 @@
 
               <div class="upload-grid">
                 <label class="dropzone" for="inspirationImage" id="inspDropzone">
-                  <input type="file" id="inspirationImage" name="inspiration_image" accept="image/*" required class="sr-only">
+                  <input type="file" id="inspirationImage" name="inspiration_image" accept="image/*" class="sr-only">
                   <div class="dropzone-top">
                     <span class="dropzone-title">תמונת השראה לסגנון</span>
                     <span class="dropzone-hint">JPG, PNG או WebP</span>
@@ -196,7 +191,7 @@
                 </label>
 
                 <label class="dropzone" for="roomImage" id="roomDropzone">
-                  <input type="file" id="roomImage" name="room_image" accept="image/*" required class="sr-only">
+                  <input type="file" id="roomImage" name="room_image" accept="image/*" class="sr-only">
                   <div class="dropzone-top">
                     <span class="dropzone-title">צילום החדר האמיתי בבית</span>
                     <span class="dropzone-hint">ישמש להפקת ההדמיות</span>
@@ -219,15 +214,15 @@
 
               <!-- Live Pipeline Progress Track -->
               <div id="pipelineProgress" class="pipeline-progress hidden" aria-live="polite">
-                <div class="prog-step" id="progStep1"><span class="prog-dot"></span><span>סריקת אגורה ולמסירה</span></div>
-                <div class="prog-step" id="progStep2"><span class="prog-dot"></span><span>שליפת תמונות וחילוץ AI</span></div>
-                <div class="prog-step" id="progStep3"><span class="prog-dot"></span><span>שער אימות וניקוד</span></div>
-                <div class="prog-step" id="progStep4"><span class="prog-dot"></span><span>עדכון הגלריה</span></div>
+                <div class="prog-step" id="progStep1"><span class="prog-dot"></span><span>חיפוש מודעות</span></div>
+                <div class="prog-step" id="progStep2"><span class="prog-dot"></span><span>השוואת תמונות</span></div>
+                <div class="prog-step" id="progStep3"><span class="prog-dot"></span><span>סינון ודירוג התאמה</span></div>
+                <div class="prog-step" id="progStep4"><span class="prog-dot"></span><span>הצגת התוצאות</span></div>
               </div>
 
               <div class="form-actions">
                 <button type="submit" id="submitSearchBtn" class="btn btn-terracotta btn-lg">
-                  <span>הפעל חיפוש וצינור אוטומטי</span>
+                  <span>התחל חיפוש</span>
                 </button>
                 <span id="searchStatusMsg" class="status-msg"></span>
               </div>
@@ -260,11 +255,11 @@
           <div class="section-row catalog-header reveal">
             <div>
               <h2 class="section-headline">גלריית הפריטים שלך.</h2>
-              <p class="section-sub-sm">מודעות מאומתות עם מרחק והובלה משוערת – לחצו להדמיה בתוך החלל האמיתי בבית.</p>
+              <p class="section-sub-sm">מודעות רלוונטיות מאגורה ומלמסירה – לחצו על כל פריט להדמיה בתוך החדר שלכם.</p>
             </div>
             <div class="filter-actions">
               <button id="resetFiltersBtn" class="btn btn-ghost btn-sm">איפוס סינון</button>
-              <button id="exportCsvBtn" class="btn btn-soft btn-sm">ייצוא CSV</button>
+              <button id="exportCsvBtn" class="btn btn-soft btn-sm">הורדת טבלה</button>
               <button id="refreshCatalogBtn" class="btn btn-soft btn-sm">רענן</button>
             </div>
           </div>
@@ -290,25 +285,16 @@
               <div class="field-inline range-field">
                 <label for="filterMaxDistance">
                   <span>מרחק מקסימלי</span>
-                  <strong class="num" id="distValLabel">250 ק"מ</strong>
+                  <strong class="num" id="distValLabel">כל הארץ</strong>
                 </label>
-                <input type="range" id="filterMaxDistance" min="5" max="250" value="250" step="5">
-              </div>
-
-              <div class="field-inline range-field">
-                <label for="filterMaxCost">
-                  <span>הובלה עד</span>
-                  <strong class="num" id="costValLabel">1,000 ש"ח</strong>
-                </label>
-                <input type="range" id="filterMaxCost" min="0" max="1000" value="1000" step="50">
+                <input type="range" id="filterMaxDistance" min="5" max="400" value="400" step="5">
               </div>
 
               <div class="field-inline">
                 <label for="sortBy">מיון לפי</label>
                 <select id="sortBy">
-                  <option value="fit_score">מידת התאמה</option>
+                  <option value="fit_score">מידת התאמה חזותית</option>
                   <option value="distance_km">קרבה גאוגרפית</option>
-                  <option value="total_cost_ils">עלות הובלה</option>
                 </select>
               </div>
             </div>
@@ -331,9 +317,9 @@
               <p class="section-sub-sm">תצוגת מפעיל ובודק (<span dir="ltr">/admin</span>): ניטור חי של רכיבי הצינור, מכסת הדמיות, חיסכון ה-Cache ותור החריגים.</p>
             </div>
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-              <div class="quota-pill" id="quotaPill" title="מעקב מכסת הדמיות חודשית (התראה אוטומטית ב-100 תמונות נותרות)">
+              <div class="quota-pill" id="quotaPill" title="מכסת Cloudflare Workers AI יומית (10,000 Neurons ביום, מתאפס ב-00:00 UTC · התראה כשנותרות 5 הדמיות)">
                 <span class="dot-indicator" id="quotaDot"></span>
-                <span class="pill-label">מכסת הדמיות</span>
+                <span class="pill-label">מכסה יומית</span>
                 <strong class="num" id="quotaPillValue" dir="ltr">-- / --</strong>
               </div>
               <button id="refreshAuditBtn" class="btn btn-soft btn-sm">רענן נתונים</button>
@@ -343,12 +329,12 @@
 
           <div class="kpi-row reveal">
             <div class="kpi-card">
-              <div class="kpi-label">הדמיות החודש</div>
+              <div class="kpi-label">הדמיות חדשות היום</div>
               <div class="kpi-value num" id="kpiGeminiUsed">0</div>
             </div>
             <div class="kpi-card">
-              <div class="kpi-label">נותרו במכסה (התראה ב-100)</div>
-              <div class="kpi-value num" id="kpiRemaining">290</div>
+              <div class="kpi-label">נותרו להיום (התראה ב-5)</div>
+              <div class="kpi-value num" id="kpiRemaining">112</div>
             </div>
             <div class="kpi-card">
               <div class="kpi-label">נחסכו בזכות Cache</div>
@@ -446,7 +432,7 @@
                   <tr>
                     <td><strong>תהליך 3 (Room Staging)</strong></td>
                     <td>הצבת הרהיט בחדר (Cloudflare FLUX.2 Klein 4B -> גיבוי 9B)</td>
-                    <td>Cache קשיח (Idempotency), שמירה אטומית ומעקב מכסה (התראה ב-100)</td>
+                    <td>Cache קשיח (Idempotency), שמירה אטומית ומעקב Neurons יומי (התראה כשנותרות 5 הדמיות)</td>
                     <td>Pillow (תקינות, רזולוציה >= 256px, מניעת תמונה ריקה) + Quarantine</td>
                   </tr>
                 </tbody>
@@ -483,9 +469,9 @@
 
       <div id="compareSliderWrap" class="compare-slider-wrap hidden">
         <div class="compare-stage" id="compareStage">
-          <img id="compareAfterImg" class="compare-img" alt="הדמיה בחדר שלך">
+          <img id="compareAfterImg" class="compare-img" alt="הדמיה בחדר שלך" onerror="handleImgError(this)">
           <div class="compare-before-clip" id="compareBeforeClip">
-            <img id="compareBeforeImg" class="compare-img" alt="החדר המקורי שלך">
+            <img id="compareBeforeImg" class="compare-img" alt="החדר המקורי שלך" onerror="handleImgError(this)">
           </div>
           <div class="compare-handle" id="compareHandle" aria-hidden="true">
             <div class="compare-knob">
@@ -514,10 +500,15 @@
         </div>
       </div>
 
+      <div class="modal-specs-box hidden" id="modalSpecsBox">
+        <div class="modal-specs-chips" id="modalSpecsChips"></div>
+        <p class="modal-specs-desc" id="modalSpecsDesc"></p>
+      </div>
+
       <div class="dss-box">
         <div class="dss-head">
-          <h4>פירוט ההתאמה החזותית לתמונת ההשראה (ללא תלות במרחק)</h4>
-          <span class="dss-total num" id="modalTotalScore">-- / 100</span>
+          <h4>פירוט ההתאמה לתמונת ההשראה</h4>
+          <span class="dss-total num" id="modalTotalScore" dir="ltr">-- / 100</span>
         </div>
         <div class="dss-bars" id="modalDssBars"></div>
       </div>
@@ -542,6 +533,6 @@
     </div>
   </footer>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=20261219g"></script>
 </body>
 </html>
