@@ -14,28 +14,44 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 
+let _ephemeralClientId = "";
+
 function getClientId() {
   const key = "roomfit_client_id";
-  let cid = "";
+  const makeId = () =>
+    typeof crypto !== "undefined" && crypto.randomUUID
+      ? `rf_${crypto.randomUUID()}`
+      : `rf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
   try {
-    cid = localStorage.getItem(key) || "";
+    let cid = localStorage.getItem(key) || "";
     if (!cid) {
-      cid =
-        typeof crypto !== "undefined" && crypto.randomUUID
-          ? `rf_${crypto.randomUUID()}`
-          : `rf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      cid = makeId();
       localStorage.setItem(key, cid);
     }
+    return cid;
   } catch {
-    cid = "rf_ephemeral";
+    if (!_ephemeralClientId) _ephemeralClientId = makeId();
+    return _ephemeralClientId;
   }
-  return cid;
 }
 
 function apiFetch(url, options = {}) {
   const headers = new Headers(options.headers || {});
   headers.set("X-Client-Id", getClientId());
   return fetch(url, { ...options, headers });
+}
+
+async function safeJson(res) {
+  const txt = await res.text();
+  try {
+    return JSON.parse(txt);
+  } catch {
+    throw new Error(
+      res.status >= 500
+        ? "השרת מתעורר או עמוס כרגע – נסו שוב בעוד כמה שניות."
+        : "התקבלה תשובה לא צפויה מהשרת – נסו שוב."
+    );
+  }
 }
 
 let revealObserver = null;
@@ -257,7 +273,7 @@ function renderSystemHealth(h) {
 
 async function loadMeta() {
   const res = await fetch("/api/meta");
-  const data = await res.json();
+  const data = await safeJson(res);
 
   const fSel = $("furnitureType");
   fSel.innerHTML = data.furniture_types
@@ -277,52 +293,303 @@ async function loadMeta() {
   renderQuota(data.quota);
 }
 
+const dropzoneControllers = {};
+let activeDropzoneInputId = null;
+
+function unwrapImageUrl(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  try {
+    const u = new URL(s);
+    if (u.hostname.includes("google.") && u.pathname.replace(/\/+$/, "") === "/imgres") {
+      const inner = u.searchParams.get("imgurl");
+      if (inner) return inner.trim();
+    }
+  } catch {
+    // non-URL or data URI
+  }
+  return s;
+}
+
+function extractImageUrlFromTransfer(dt) {
+  if (!dt) return "";
+  const html = dt.getData("text/html") || "";
+  if (html) {
+    const m = html.match(/<img[^>]+src=["']([^"']+)["']/i);
+    if (m && m[1]) return unwrapImageUrl(m[1].replace(/&amp;/g, "&"));
+  }
+  const uriList = dt.getData("text/uri-list") || "";
+  if (uriList) {
+    const first = uriList
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find((s) => s && !s.startsWith("#"));
+    if (first) return unwrapImageUrl(first);
+  }
+  const plain = (dt.getData("text/plain") || "").trim();
+  if (/^(https?:\/\/|data:image\/)/i.test(plain)) return unwrapImageUrl(plain);
+  return "";
+}
+
+async function imageUrlToFile(rawUrl, fallbackName = "pasted_image.jpg") {
+  const url = unwrapImageUrl(rawUrl);
+  if (!url) throw new Error("לא נמצאה תמונה להדבקה.");
+
+  if (/^data:image\/svg/i.test(url)) {
+    throw new Error("פורמט SVG אינו נתמך – נסו לבחור או להעתיק תמונת JPG / PNG / WebP.");
+  }
+
+  if (/^data:image\//i.test(url)) {
+    const resp = await fetch(url);
+    const blob = await resp.blob();
+    const ext = (blob.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "") || "png";
+    return new File([blob], `pasted.${ext}`, { type: blob.type || "image/png" });
+  }
+
+  if (/^https?:\/\//i.test(url)) {
+    // Same-origin image dragged from our own page -> fetch directly without server proxy
+    try {
+      const parsed = new URL(url);
+      if (parsed.origin === window.location.origin) {
+        const direct = await fetch(url);
+        if (direct.ok) {
+          const blob = await direct.blob();
+          if (blob.type && blob.type.startsWith("image/") && !blob.type.includes("svg")) {
+            return new File([blob], fallbackName, { type: blob.type });
+          }
+        }
+      }
+    } catch {
+      // fall through to server proxy
+    }
+
+    const resp = await apiFetch("/api/fetch-image-url", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url }),
+    });
+    if (!resp.ok) {
+      let detail = "לא הצלחנו לטעון את התמונה – נסו 'העתק תמונה' והדבקה (Ctrl+V).";
+      try {
+        const errJson = await resp.json();
+        if (errJson.detail) detail = errJson.detail;
+      } catch {
+        // keep default Hebrew message
+      }
+      throw new Error(detail);
+    }
+    const blob = await resp.blob();
+    return new File([blob], fallbackName, { type: blob.type || "image/jpeg" });
+  }
+
+  throw new Error("הקישור אינו תמונה תקינה – נסו להעתיק את התמונה עצמה ולהדביק.");
+}
+
 function setupImagePreview(inputId, wrapId, zoneId) {
   const input = $(inputId);
   const wrap = $(wrapId);
   const zone = $(zoneId);
+  const initialEmptyHtml = wrap.innerHTML;
+  let currentBlobUrl = null;
+  let fetchSeq = 0;
 
-  function applyFile(file) {
+  function revokePrev() {
+    if (currentBlobUrl) {
+      URL.revokeObjectURL(currentBlobUrl);
+      currentBlobUrl = null;
+    }
+  }
+
+  function clearFile() {
+    fetchSeq += 1;
+    revokePrev();
+    input.value = "";
+    try {
+      input.files = new DataTransfer().files;
+    } catch {
+      // ignore
+    }
+    wrap.innerHTML = initialEmptyHtml;
+    zone.classList.remove("has-file", "missing-error", "drag-over");
+  }
+
+  function setInputFile(file) {
     if (!file) return;
-    if (!file.type.startsWith("image/")) {
+    if (!file.type || !file.type.startsWith("image/")) {
       showToast("ניתן להעלות קובץ תמונה בלבד (JPG, PNG או WebP).", "error");
-      input.value = "";
+      return;
+    }
+    if (file.type.toLowerCase().includes("svg")) {
+      showToast("פורמט SVG אינו נתמך – נסו לבחור או להעתיק תמונת JPG / PNG / WebP.", "error");
       return;
     }
     if (file.size > 15 * 1024 * 1024) {
       showToast("גודל התמונה חורג מ-15MB. אנא בחר תמונה קטנה יותר.", "error");
-      input.value = "";
       return;
     }
-    const url = URL.createObjectURL(file);
-    wrap.innerHTML = `<img src="${url}" alt="תצוגה מקדימה">`;
+    fetchSeq += 1;
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      input.files = dt.files;
+    } catch {
+      // Fallback if already assigned by file picker
+    }
+    revokePrev();
+    currentBlobUrl = URL.createObjectURL(file);
+    wrap.innerHTML = `<img src="${currentBlobUrl}" alt="תצוגה מקדימה">`;
     zone.classList.add("has-file");
     zone.classList.remove("missing-error");
   }
 
-  input.addEventListener("change", (e) => applyFile(e.target.files?.[0]));
+  async function applyFromUrl(rawUrl) {
+    const seq = ++fetchSeq;
+    zone.classList.add("drag-over");
+    try {
+      showToast("טוען תמונה...");
+      const file = await imageUrlToFile(rawUrl, `${inputId}.jpg`);
+      if (seq !== fetchSeq) return; // Ignore stale response if user dropped/cleared newer image
+      setInputFile(file);
+      showToast("התמונה נטענה בהצלחה!", "ok");
+    } catch (err) {
+      if (seq === fetchSeq) {
+        showToast(err.message || "לא הצלחנו לטעון את התמונה.", "error");
+      }
+    } finally {
+      if (seq === fetchSeq) zone.classList.remove("drag-over");
+    }
+  }
+
+  dropzoneControllers[inputId] = { setInputFile, applyFromUrl, clearFile, input, zone };
+
+  input.addEventListener("change", (e) => setInputFile(e.target.files?.[0]));
+
+  zone.addEventListener("mouseenter", () => {
+    activeDropzoneInputId = inputId;
+  });
+  zone.addEventListener("focus", () => {
+    activeDropzoneInputId = inputId;
+  });
 
   zone.addEventListener("dragover", (e) => {
     e.preventDefault();
     zone.classList.add("drag-over");
   });
   zone.addEventListener("dragleave", () => zone.classList.remove("drag-over"));
-  zone.addEventListener("drop", (e) => {
+  zone.addEventListener("drop", async (e) => {
     e.preventDefault();
     zone.classList.remove("drag-over");
     const file = e.dataTransfer?.files?.[0];
     if (file) {
-      const dt = new DataTransfer();
-      dt.items.add(file);
-      input.files = dt.files;
-      applyFile(file);
+      setInputFile(file);
+      return;
     }
+    const droppedUrl = extractImageUrlFromTransfer(e.dataTransfer);
+    if (droppedUrl) {
+      await applyFromUrl(droppedUrl);
+      return;
+    }
+    showToast("לא זוהתה תמונה בגרירה – נסו 'העתק תמונה' והדבקה (Ctrl+V).", "error");
   });
 }
 
+window.clearDropzone = function (event, inputId) {
+  if (event) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+  const ctrl = dropzoneControllers[inputId];
+  if (ctrl) ctrl.clearFile();
+};
+
+window.pasteIntoDropzone = async function (event, inputId) {
+  if (event) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+  activeDropzoneInputId = inputId;
+  const ctrl = dropzoneControllers[inputId];
+  if (!ctrl) return;
+
+  if (!navigator.clipboard) {
+    showToast("לחצו Ctrl+V כדי להדביק תמונה ישירות לתיבה.", "ok");
+    ctrl.zone.focus();
+    return;
+  }
+
+  try {
+    if (navigator.clipboard.read) {
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        const imgType = item.types.find((t) => t.startsWith("image/"));
+        if (imgType) {
+          const blob = await item.getType(imgType);
+          const ext = (imgType.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "") || "png";
+          const file = new File([blob], `${inputId}_paste.${ext}`, { type: imgType });
+          ctrl.setInputFile(file);
+          showToast("התמונה הודבקה בהצלחה!", "ok");
+          return;
+        }
+      }
+    }
+    if (navigator.clipboard.readText) {
+      const txt = (await navigator.clipboard.readText()).trim();
+      if (/^(https?:\/\/|data:image\/)/i.test(txt)) {
+        await ctrl.applyFromUrl(txt);
+        return;
+      }
+    }
+    showToast("אין כרגע תמונה בלוח – העתיקו תמונה (העתק תמונה / צילום מסך) ולחצו שוב או Ctrl+V.", "error");
+  } catch {
+    ctrl.zone.focus();
+    showToast("לחצו Ctrl+V כדי להדביק את התמונה שהעתקתם.", "ok");
+  }
+};
+
+document.addEventListener("paste", async (e) => {
+  if (state.activeTab !== "search") return;
+  const tag = (document.activeElement?.tagName || "").toUpperCase();
+  if (tag === "INPUT" && document.activeElement?.type !== "file") return;
+  if (tag === "TEXTAREA") return;
+
+  const cd = e.clipboardData;
+  if (!cd) return;
+
+  // Pick hovered/focused dropzone, or otherwise the first empty dropzone (inspiration -> room)
+  let targetId = activeDropzoneInputId;
+  if (!targetId || !dropzoneControllers[targetId]) {
+    targetId = !$("inspirationImage")?.files?.length
+      ? "inspirationImage"
+      : !$("roomImage")?.files?.length
+        ? "roomImage"
+        : "inspirationImage";
+  }
+  const ctrl = dropzoneControllers[targetId];
+  if (!ctrl) return;
+
+  const items = Array.from(cd.items || []);
+  const imgItem = items.find((it) => it.kind === "file" && it.type.startsWith("image/"));
+  if (imgItem) {
+    e.preventDefault();
+    const rawFile = imgItem.getAsFile();
+    if (rawFile) {
+      const ext = (rawFile.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "") || "png";
+      const named = new File([rawFile], `${targetId}_paste.${ext}`, { type: rawFile.type });
+      ctrl.setInputFile(named);
+      showToast("התמונה הודבקה בהצלחה!", "ok");
+    }
+    return;
+  }
+
+  const pastedUrl = extractImageUrlFromTransfer(cd);
+  if (pastedUrl) {
+    e.preventDefault();
+    await ctrl.applyFromUrl(pastedUrl);
+  }
+});
+
 async function loadSearches() {
   const res = await apiFetch("/api/searches");
-  const rows = await res.json();
+  const rows = await safeJson(res);
   state.searches = rows;
 
   const filterSel = $("filterSearchId");
@@ -380,7 +647,7 @@ window.closeSearchWatch = async function (searchId) {
   await apiFetch(`/api/searches/${searchId}/close`, { method: "POST" });
   showToast(`המעקב היומי עבור בקשה #${searchId} נעצר.`);
   await loadSearches();
-  await loadAuditAndQuarantine();
+  if (state.activeTab === "audit") await loadAuditAndQuarantine();
 };
 
 window.runDailyNow = async function (searchId) {
@@ -394,7 +661,7 @@ window.runDailyNow = async function (searchId) {
   showToast("בודק אם עלו מודעות חדשות...");
   try {
     const res = await apiFetch(`/api/searches/${searchId}/run-daily`, { method: "POST" });
-    const data = await res.json();
+    const data = await safeJson(res);
     if (data.ok) {
       showToast(
         data.daily_run.items_approved > 0
@@ -406,6 +673,8 @@ window.runDailyNow = async function (searchId) {
     }
     await loadSearches();
     await loadCatalog();
+  } catch (err) {
+    showToast(err.message || "לא הצלחנו לבדוק כרגע – נסו שוב.", "error");
   } finally {
     state.dailyInFlight.delete(searchId);
     if (btn) {
@@ -428,7 +697,7 @@ async function loadCatalog() {
   params.set("sort_by", sortBy);
 
   const res = await apiFetch(`/api/catalog?${params.toString()}`);
-  const items = await res.json();
+  const items = await safeJson(res);
   state.catalog = items;
   $("catalogCountBadge").textContent = items.length;
   moveTabIndicator();
@@ -514,7 +783,7 @@ function renderItemCard(item, idx = 0) {
       <div class="item-img-wrap" id="imgWrap-${item.id}" onclick="openItemModal(${item.id})" title="לחץ להשוואה ופירוט ציון">
         <img src="${escapeHtml(shownImg)}" alt="${escapeHtml(item.title)}" id="img-${item.id}" onerror="handleImgError(this)">
         <span class="source-badge">${escapeHtml(item.source_site)}</span>
-        <span class="score-badge num ${scoreColorClass(item.fit_score)}" dir="ltr">${item.fit_score}/100</span>
+        <span class="score-badge num ${scoreColorClass(item.fit_score)}" dir="ltr" title="${item.has_inspiration === false ? "ציון איכות מודעה" : "ציון התאמה לתמונת ההשראה"}">${item.fit_score}/100</span>
         ${
           hasStaged
             ? `<div class="card-mode-toggle" onclick="event.stopPropagation()">
@@ -630,15 +899,30 @@ window.openItemModal = function (itemId) {
     }
   }
 
-  const sb = item.score_breakdown || { color_pts: 0, shape_pts: 0, material_pts: 0, image_pts: 0, total: item.fit_score };
+  const sb = item.score_breakdown || { mode: "visual", color_pts: 0, shape_pts: 0, material_pts: 0, image_pts: 0, total: item.fit_score };
   $("modalTotalScore").textContent = `${item.fit_score} / 100`;
 
-  const metrics = [
-    { name: "התאמת צבע וגוון לתמונת ההשראה", pts: sb.color_pts ?? 0, max: 35 },
-    { name: "התאמת צורה ופרופורציות", pts: sb.shape_pts ?? 0, max: 35 },
-    { name: "התאמת חומר וסגנון עיצובי", pts: sb.material_pts ?? 0, max: 25 },
-    { name: "איכות ותקינות התמונה", pts: sb.image_pts ?? 0, max: 5 },
-  ];
+  const isGeneralMode = sb.mode === "general" || item.has_inspiration === false;
+  const scoreHeading = $("modalScoreHeading");
+  if (scoreHeading) {
+    scoreHeading.textContent = isGeneralMode
+      ? "פירוט איכות המודעה (חיפוש כללי ללא השראה)"
+      : "פירוט ההתאמה לתמונת ההשראה";
+  }
+
+  const metrics = isGeneralMode
+    ? [
+        { name: "מצב הפריט כפי שצוין במודעה", pts: sb.condition_pts ?? 25, max: 45 },
+        { name: "תמונה אמיתית וברורה של הפריט", pts: sb.image_pts ?? 30, max: 30 },
+        { name: "פירוט מידות (רוחב / עומק / גובה)", pts: sb.specs_pts ?? 0, max: 15 },
+        { name: "פירוט ותיאור המודעה", pts: sb.detail_pts ?? 0, max: 10 },
+      ]
+    : [
+        { name: "התאמת צבע וגוון לתמונת ההשראה", pts: sb.color_pts ?? 0, max: 35 },
+        { name: "התאמת צורה ופרופורציות", pts: sb.shape_pts ?? 0, max: 35 },
+        { name: "התאמת חומר וסגנון עיצובי", pts: sb.material_pts ?? 0, max: 25 },
+        { name: "איכות ותקינות התמונה", pts: sb.image_pts ?? 0, max: 5 },
+      ];
 
   $("modalDssBars").innerHTML = metrics
     .map(
@@ -693,7 +977,7 @@ window.stageItem = async function (itemId) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ item_id: itemId }),
     });
-    const data = await res.json();
+    const data = await safeJson(res);
     if (data.quota) renderQuota(data.quota);
 
     if (!res.ok || !data.ok) {
@@ -965,17 +1249,11 @@ document.addEventListener("DOMContentLoaded", async () => {
     e.preventDefault();
     const inspFile = $("inspirationImage").files?.[0];
     const roomFile = $("roomImage").files?.[0];
-    $("inspDropzone").classList.toggle("missing-error", !inspFile);
+    $("inspDropzone").classList.remove("missing-error");
     $("roomDropzone").classList.toggle("missing-error", !roomFile);
-    if (!inspFile || !roomFile) {
-      const missingText = !inspFile && !roomFile
-        ? "יש להעלות גם תמונת השראה וגם צילום של החדר כדי להתחיל."
-        : !inspFile
-          ? "חסרה תמונת השראה לסגנון – העלו תמונה והמשיכו."
-          : "חסר צילום של החדר האמיתי בבית – העלו תמונה והמשיכו.";
-      showToast(missingText, "error");
-      const firstMissing = !inspFile ? $("inspDropzone") : $("roomDropzone");
-      firstMissing.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (!roomFile) {
+      showToast("יש להעלות צילום של החדר האמיתי בבית כדי שנוכל להציג בו את הרהיט.", "error");
+      $("roomDropzone").scrollIntoView({ behavior: "smooth", block: "center" });
       return;
     }
     const btn = $("submitSearchBtn");
@@ -990,8 +1268,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     try {
       const fd = new FormData(e.target);
+      if (!inspFile) fd.delete("inspiration_image");
       const res = await apiFetch("/api/searches", { method: "POST", body: fd });
-      const data = await res.json();
+      const data = await safeJson(res);
       clearTimeout(t1);
       clearTimeout(t2);
 
@@ -1020,7 +1299,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         startMakeResultPolling(data.search_id);
       }
       await loadCatalog();
-      await loadAuditAndQuarantine();
+      if (state.activeTab === "audit") await loadAuditAndQuarantine();
       setTimeout(() => switchTab("catalog"), 700);
     } catch (err) {
       clearTimeout(t1);
@@ -1037,7 +1316,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   await loadMeta();
   await loadSearches();
   await loadCatalog();
-  await loadAuditAndQuarantine();
   requestAnimationFrame(() => {
     moveTabIndicator();
     observeReveals();

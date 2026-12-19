@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Heebo:wght@300;400;500;600;700&family=Rubik:wght@300;400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=20261219g">
+  <link rel="stylesheet" href="/static/styles.css?v=20261219n">
 </head>
 <body>
   <!-- Dynamic Daily Quota Alert Banner (shown automatically when <= 5 daily stagings remain) -->
@@ -132,10 +132,6 @@
               <div class="art-photo-wrap">
                 <img src="/static/assets/editorial-corner.jpg" alt="פינת ישיבה חמה עם כורסת עץ אגוז ושולחן טרוורטין" loading="lazy">
               </div>
-              <div class="art-caption">
-                <span>איזון בין חומר, אור ופרופורציה</span>
-                <span>אגורה · למסירה · הדמיה בחלל</span>
-              </div>
             </div>
           </div>
         </div>
@@ -169,11 +165,14 @@
               </div>
 
               <div class="upload-grid">
-                <label class="dropzone" for="inspirationImage" id="inspDropzone">
+                <label class="dropzone" for="inspirationImage" id="inspDropzone" tabindex="0">
                   <input type="file" id="inspirationImage" name="inspiration_image" accept="image/*" class="sr-only">
                   <div class="dropzone-top">
-                    <span class="dropzone-title">תמונת השראה לסגנון</span>
-                    <span class="dropzone-hint">JPG, PNG או WebP</span>
+                    <span class="dropzone-title">תמונת השראה לסגנון (אופציונלי)</span>
+                    <div class="dropzone-tools">
+                      <button type="button" class="paste-chip-btn clear-chip-btn" onclick="clearDropzone(event, 'inspirationImage')">הסר</button>
+                      <button type="button" class="paste-chip-btn" onclick="pasteIntoDropzone(event, 'inspirationImage')">הדבק תמונה</button>
+                    </div>
                   </div>
                   <div class="preview-wrap" id="inspPreviewWrap">
                     <div class="preview-empty">
@@ -184,17 +183,20 @@
                           <path d="m21 15-5-5L5 21"/>
                         </svg>
                       </div>
-                      <strong>העלו תמונת השראה</strong>
-                      <span>גררו לכאן או לחצו לבחירה מהמכשיר</span>
+                      <strong>רוצים לדרג לפי סגנון? צרפו השראה (לא חובה)</strong>
+                      <span>דלגו לחיפוש כללי בקטגוריה, או גררו / הדביקו תמונה (Ctrl+V)</span>
                     </div>
                   </div>
                 </label>
 
-                <label class="dropzone" for="roomImage" id="roomDropzone">
+                <label class="dropzone" for="roomImage" id="roomDropzone" tabindex="0">
                   <input type="file" id="roomImage" name="room_image" accept="image/*" class="sr-only">
                   <div class="dropzone-top">
                     <span class="dropzone-title">צילום החדר האמיתי בבית</span>
-                    <span class="dropzone-hint">ישמש להפקת ההדמיות</span>
+                    <div class="dropzone-tools">
+                      <button type="button" class="paste-chip-btn clear-chip-btn" onclick="clearDropzone(event, 'roomImage')">הסר</button>
+                      <button type="button" class="paste-chip-btn" onclick="pasteIntoDropzone(event, 'roomImage')">הדבק תמונה</button>
+                    </div>
                   </div>
                   <div class="preview-wrap" id="roomPreviewWrap">
                     <div class="preview-empty">
@@ -205,8 +207,8 @@
                           <path d="M9 21v-6h6v6"/>
                         </svg>
                       </div>
-                      <strong>העלו צילום של החלל</strong>
-                      <span>צלמו את הפינה שבה הרהיט יוצב</span>
+                      <strong>העלו, גררו או הדביקו צילום של החלל</strong>
+                      <span>בחרו מהמכשיר, גררו ישר מהדפדפן או לחצו Ctrl+V</span>
                     </div>
                   </div>
                 </label>
@@ -293,7 +295,7 @@
               <div class="field-inline">
                 <label for="sortBy">מיון לפי</label>
                 <select id="sortBy">
-                  <option value="fit_score">מידת התאמה חזותית</option>
+                  <option value="fit_score">התאמה / איכות מודעה</option>
                   <option value="distance_km">קרבה גאוגרפית</option>
                 </select>
               </div>
@@ -507,7 +509,7 @@
 
       <div class="dss-box">
         <div class="dss-head">
-          <h4>פירוט ההתאמה לתמונת ההשראה</h4>
+          <h4 id="modalScoreHeading">פירוט ההתאמה לתמונת ההשראה</h4>
           <span class="dss-total num" id="modalTotalScore" dir="ltr">-- / 100</span>
         </div>
         <div class="dss-bars" id="modalDssBars"></div>
@@ -533,6 +535,6 @@
     </div>
   </footer>
 
-  <script src="/static/app.js?v=20261219g"></script>
+  <script src="/static/app.js?v=20261219n"></script>
 </body>
 </html>
