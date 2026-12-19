@@ -200,19 +200,19 @@ def test_process2_gates_scoring_and_quarantine(isolated_env):
     assert res["items_approved"] == 2
     assert res["items_quarantined"] == 3
 
-    # Beer Sheva item: distance 0 km, high style (45) + dist<=5 (35) + like-new (15) + image (5) = 100
+    # Beer Sheva item: high visual match (35+35+25) + verified image (5) = 100 (pure visual, zero distance penalty!)
     bs_item = res["approved_items"][0]
     assert bs_item["city"] == "באר שבע"
     assert bs_item["distance_km"] == 0.0
     assert bs_item["estimated_delivery_ils"] == 320  # 250 large + 0 dist + 70 no elevator
     assert bs_item["fit_score"] == 100
 
-    # Tel Aviv item: >70 km away -> lower score, higher delivery
+    # Tel Aviv item: >80 km away -> higher delivery cost, medium visual match (20+20+14+5 = 59)
     tlv_item = res["approved_items"][1]
     assert tlv_item["city"] == "תל אביב-יפו"
     assert tlv_item["distance_km"] > 80.0
     assert tlv_item["estimated_delivery_ils"] == 530  # 250 large + 280 (>70km)
-    assert tlv_item["fit_score"] < bs_item["fit_score"]
+    assert tlv_item["fit_score"] == 59
 
 
 def test_process2_rejects_bad_ai_schema_in_pydantic_gate(isolated_env):
@@ -731,3 +731,107 @@ def test_israel_timezone_agora_cdn_passthrough_and_cloud_sync(isolated_env, monk
     ):
         assert cloud_persistence.restore_db_from_cloud(cold_db) is True
     assert cold_db.exists() and cold_db.stat().st_size > 0
+
+
+def test_category_exclusion_and_vision_style_gate(isolated_env):
+    from app.agora_lamesira_scanner import _title_matches_category
+    from app.cities import calculate_fit_score, normalize_city
+
+    # 1. Deterministic scanner exclusion gate: bookshelf-desk, Wanted ads & accessories MUST be blocked!
+    assert _title_matches_category("ספרייה עם שולחן כתיבה / ספרייה עם ארונית", "שולחן סלון") is False
+    assert _title_matches_category("שולחן אוכל נפתח 6 כיסאות", "שולחן סלון") is False
+    assert _title_matches_category("מחפש שולחן סלון לבן", "שולחן סלון") is False
+    assert _title_matches_category("כיסוי לספה תלת מושבית", "ספה") is False
+    assert _title_matches_category("שולחן סלון עגול לבן", "שולחן סלון") is True
+
+    # 2. Longest-city-first normalization: "בגן יבנה" MUST match "גן יבנה", NOT "יבנה"!
+    assert normalize_city("למסירה בגן יבנה") == "גן יבנה"
+    assert normalize_city("למסירה ביבנה") == "יבנה"
+
+    # 3. Distance MUST NOT change visual fit score!
+    score_near = calculate_fit_score(style_match_level="גבוהה", distance_km=1.0, has_valid_image=True)
+    score_far = calculate_fit_score(style_match_level="גבוהה", distance_km=180.0, has_valid_image=True)
+    assert score_near == score_far == 100
+
+    sid = _seed_search(isolated_env["uploads"], isolated_env["db"])
+    prod_img = isolated_env["uploads"] / "prod_cat.png"
+    prod_img.write_bytes(_make_sample_image())
+
+    payload = process2_enricher.RawMatchesWebhookPayload(
+        search_id=sid,
+        matches=[
+            # Item 1: Already given away ("הפריט נמסר") -> MUST go to Quarantine before AI!
+            process2_enricher.RawMatchInput(
+                source_site="למסירה",
+                title="ספה מודרנית",
+                raw_city="גן יבנה",
+                style_match_level="גבוהה",
+                listing_url="https://lemesira.co.il/listings/sold-sofa-0",
+                image_url="/media/uploads/prod_cat.png",
+                description="הפריט נמסר בהצלחה, תודה לפונים",
+            ),
+            # Item 2: Gemini Vision flags category_match=False -> MUST go to Quarantine
+            process2_enricher.RawMatchInput(
+                source_site="למסירה",
+                title="ספרייה עם שולחן כתיבה",
+                raw_city="גן יבנה",
+                style_match_level="גבוהה",
+                listing_url="https://lemesira.co.il/listings/bookshelf-desk-1",
+                image_url="/media/uploads/prod_cat.png",
+                description="ספריית עץ עם שולחן כתיבה",
+            ),
+            # Item 3: Real matching category, low visual match -> pure visual score 5+5+3+5 = 18!
+            process2_enricher.RawMatchInput(
+                source_site="למסירה",
+                title="ספה חומה ישנה",
+                raw_city="גן יבנה",
+                style_match_level="גבוהה",
+                listing_url="https://lemesira.co.il/listings/sofa-brown-2",
+                image_url="/media/uploads/prod_cat.png",
+                description="ספה במצב טוב",
+            ),
+        ],
+    )
+    with patch.object(
+        process2_enricher,
+        "extract_attributes_with_gemini",
+        side_effect=[
+            (
+                {
+                    "item_condition": "טוב",
+                    "size_class": "גדול",
+                    "floor_no_elevator": False,
+                    "neighborhood": "",
+                    "short_summary_he": "ספריית עץ",
+                    "category_match": False,
+                    "visual_style_match": "נמוכה",
+                    "color_match": "נמוכה",
+                    "shape_match": "נמוכה",
+                    "material_style_match": "נמוכה",
+                },
+                "gemini_vision",
+            ),
+            (
+                {
+                    "item_condition": "טוב",
+                    "size_class": "גדול",
+                    "floor_no_elevator": False,
+                    "neighborhood": "",
+                    "short_summary_he": "ספה חומה במצב טוב",
+                    "category_match": True,
+                    "visual_style_match": "נמוכה",
+                    "color_match": "נמוכה",
+                    "shape_match": "נמוכה",
+                    "material_style_match": "נמוכה",
+                },
+                "gemini_vision",
+            ),
+        ],
+    ):
+        res = process2_enricher.run_process2_enrich(payload, db_path=isolated_env["db"], skip_network_fetch=True)
+
+    assert res["items_quarantined"] == 2
+    assert res["items_approved"] == 1
+    assert res["approved_items"][0]["city"] == "גן יבנה"
+    # Pure visual score: color(5) + shape(5) + material(3) + verified_image(5) = 18!
+    assert res["approved_items"][0]["fit_score"] == 18
