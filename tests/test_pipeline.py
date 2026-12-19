@@ -835,3 +835,44 @@ def test_category_exclusion_and_vision_style_gate(isolated_env):
     assert res["approved_items"][0]["city"] == "גן יבנה"
     # Pure visual score: color(5) + shape(5) + material(3) + verified_image(5) = 18!
     assert res["approved_items"][0]["fit_score"] == 18
+
+
+def test_user_session_privacy_isolation(isolated_env):
+    client = TestClient(main.app)
+    img_bytes = _make_sample_image()
+
+    with patch.object(main, "run_local_live_scan_with_diagnostics", return_value=([], "agora=OK(0) | lemesira=OK(0)")):
+        r_a = client.post(
+            "/api/searches",
+            headers={"X-Client-Id": "user-alice"},
+            data={"furniture_type": "ספה", "city": "באר שבע", "max_cost_ils": "400", "user_email": ""},
+            files={
+                "inspiration_image": ("insp.png", img_bytes, "image/png"),
+                "room_image": ("room.png", img_bytes, "image/png"),
+            },
+        )
+        r_b = client.post(
+            "/api/searches",
+            headers={"X-Client-Id": "user-bob"},
+            data={"furniture_type": "שולחן סלון", "city": "תל אביב-יפו", "max_cost_ils": "500", "user_email": ""},
+            files={
+                "inspiration_image": ("insp.png", img_bytes, "image/png"),
+                "room_image": ("room.png", img_bytes, "image/png"),
+            },
+        )
+    assert r_a.status_code == 200 and r_b.status_code == 200
+    sid_a = r_a.json()["search_id"]
+    sid_b = r_b.json()["search_id"]
+
+    # Alice sees ONLY her own search, Bob sees ONLY his own search, brand-new Charlie sees 0!
+    list_a = client.get("/api/searches", headers={"X-Client-Id": "user-alice"}).json()
+    list_b = client.get("/api/searches", headers={"X-Client-Id": "user-bob"}).json()
+    list_c = client.get("/api/searches", headers={"X-Client-Id": "user-charlie"}).json()
+    assert [s["id"] for s in list_a] == [sid_a]
+    assert [s["id"] for s in list_b] == [sid_b]
+    assert list_c == []
+
+    # Bob CANNOT close Alice's search (404)!
+    assert client.post(f"/api/searches/{sid_a}/close", headers={"X-Client-Id": "user-bob"}).status_code == 404
+    # Alice CAN close her own search (200)!
+    assert client.post(f"/api/searches/{sid_a}/close", headers={"X-Client-Id": "user-alice"}).status_code == 200
