@@ -856,8 +856,14 @@ window.openItemModal = function (itemId) {
   $("modalStagedImg").src = hasStaged ? item.staged_image_path : item.room_image_path;
   $("modalOrigLink").href = item.listing_url;
   const mStageBtn = $("modalStageBtn");
+  const isThisStaging = state.stagingInFlight.has(itemId);
   mStageBtn.dataset.mode = hasStaged ? "download" : "stage";
-  mStageBtn.textContent = hasStaged ? "הורד תמונת הדמיה" : "הצג לי הדמיה של המוצר בחדר שלי";
+  mStageBtn.disabled = isThisStaging && !hasStaged;
+  mStageBtn.textContent = hasStaged
+    ? "הורד תמונת הדמיה"
+    : isThisStaging
+      ? "מכין הדמיה בחדר שלך..."
+      : "הצג לי הדמיה של המוצר בחדר שלי";
 
   if (hasStaged) {
     $("modalViewSwitch").classList.remove("hidden");
@@ -955,15 +961,19 @@ window.stageItem = async function (itemId) {
   const btn = $(`stageBtn-${itemId}`);
   const msg = $(`stageMsg-${itemId}`);
   const imgWrap = $(`imgWrap-${itemId}`);
-  const mBtn = state.activeModalItemId === itemId ? $("modalStageBtn") : null;
+  const getActiveModalBtn = () =>
+    state.activeModalItemId === itemId && !$("itemModal").classList.contains("hidden")
+      ? $("modalStageBtn")
+      : null;
 
   if (btn) {
     btn.disabled = true;
     btn.textContent = "מכין הדמיה בחדר שלך...";
   }
-  if (mBtn && mBtn.dataset.mode !== "download") {
-    mBtn.disabled = true;
-    mBtn.textContent = "מכין הדמיה בחדר שלך...";
+  const initMBtn = getActiveModalBtn();
+  if (initMBtn && initMBtn.dataset.mode !== "download") {
+    initMBtn.disabled = true;
+    initMBtn.textContent = "מכין הדמיה בחדר שלך...";
   }
   if (imgWrap) imgWrap.classList.add("is-staging");
   if (msg) {
@@ -991,9 +1001,10 @@ window.stageItem = async function (itemId) {
         btn.disabled = false;
         btn.textContent = "נסה שוב";
       }
-      if (mBtn && mBtn.dataset.mode !== "download") {
-        mBtn.disabled = false;
-        mBtn.textContent = "נסה שוב";
+      const errMBtn = getActiveModalBtn();
+      if (errMBtn && errMBtn.dataset.mode !== "download") {
+        errMBtn.disabled = false;
+        errMBtn.textContent = "נסה שוב";
       }
       return;
     }
@@ -1028,13 +1039,15 @@ window.stageItem = async function (itemId) {
       btn.disabled = false;
       btn.textContent = "הצג לי הדמיה של המוצר בחדר שלי";
     }
-    if (mBtn && mBtn.dataset.mode !== "download") {
-      mBtn.disabled = false;
-      mBtn.textContent = "הצג לי הדמיה של המוצר בחדר שלי";
+    const catchMBtn = getActiveModalBtn();
+    if (catchMBtn && catchMBtn.dataset.mode !== "download") {
+      catchMBtn.disabled = false;
+      catchMBtn.textContent = "הצג לי הדמיה של המוצר בחדר שלי";
     }
   } finally {
     state.stagingInFlight.delete(itemId);
-    if (mBtn) mBtn.disabled = false;
+    const finMBtn = getActiveModalBtn();
+    if (finMBtn) finMBtn.disabled = false;
   }
 };
 
@@ -1047,16 +1060,24 @@ function statusPillClass(status) {
 }
 
 async function loadAuditAndQuarantine() {
-  const [logsRes, quarRes, quotaRes, metaRes] = await Promise.all([
-    fetch("/api/logs"),
-    fetch("/api/quarantine"),
-    fetch("/api/quota-status"),
-    fetch("/api/meta"),
-  ]);
-  const logs = await logsRes.json();
-  const quar = await quarRes.json();
-  const quota = await quotaRes.json();
-  const meta = await metaRes.json();
+  let logs, quar, quota, meta;
+  try {
+    const [logsRes, quarRes, quotaRes, metaRes] = await Promise.all([
+      fetch("/api/logs"),
+      fetch("/api/quarantine"),
+      fetch("/api/quota-status"),
+      fetch("/api/meta"),
+    ]);
+    [logs, quar, quota, meta] = await Promise.all([
+      safeJson(logsRes),
+      safeJson(quarRes),
+      safeJson(quotaRes),
+      safeJson(metaRes),
+    ]);
+  } catch (err) {
+    showToast(err.message || "לא הצלחנו לטעון את נתוני הבקרה – לחצו 'רענן נתונים'.", "error");
+    return;
+  }
 
   renderSystemHealth(meta.system_health);
   renderQuota(quota);
@@ -1313,9 +1334,23 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  await loadMeta();
-  await loadSearches();
-  await loadCatalog();
+  try {
+    await loadMeta();
+  } catch {
+    showToast("השרת מתעורר כרגע – טוען את האתר...", "ok");
+    await new Promise((r) => setTimeout(r, 2500));
+    try {
+      await loadMeta();
+    } catch {
+      showToast("לא הצלחנו להתחבר לשרת – רעננו את העמוד בעוד רגע.", "error");
+    }
+  }
+  try {
+    await loadSearches();
+    await loadCatalog();
+  } catch {
+    // Non-fatal on transient cold start
+  }
   requestAnimationFrame(() => {
     moveTabIndicator();
     observeReveals();
