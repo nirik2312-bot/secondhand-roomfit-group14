@@ -8,10 +8,16 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.7"
+      - key: TZ
+        value: Asia/Jerusalem
       - key: GEMINI_TEXT_MODEL
         value: gemini-3.1-flash-lite
-      - key: GEMINI_IMAGE_MODEL
-        value: gemini-3.1-flash-image
+      - key: ENABLE_GEMINI_IMAGE
+        value: "false"
+      - key: CLOUDFLARE_IMAGE_MODEL
+        value: "@cf/black-forest-labs/flux-2-klein-4b"
+      - key: CLOUDFLARE_FALLBACK_MODEL
+        value: "@cf/black-forest-labs/flux-2-klein-9b"
       - key: MONTHLY_IMAGE_LIMIT
         value: "290"
       - key: IMAGE_ALERT_THRESHOLD_REMAINING
