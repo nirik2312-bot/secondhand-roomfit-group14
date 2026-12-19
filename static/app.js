@@ -10,6 +10,30 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 
+function getClientId() {
+  const key = "roomfit_client_id";
+  let cid = "";
+  try {
+    cid = localStorage.getItem(key) || "";
+    if (!cid) {
+      cid =
+        typeof crypto !== "undefined" && crypto.randomUUID
+          ? `rf_${crypto.randomUUID()}`
+          : `rf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+      localStorage.setItem(key, cid);
+    }
+  } catch {
+    cid = "rf_ephemeral";
+  }
+  return cid;
+}
+
+function apiFetch(url, options = {}) {
+  const headers = new Headers(options.headers || {});
+  headers.set("X-Client-Id", getClientId());
+  return fetch(url, { ...options, headers });
+}
+
 let revealObserver = null;
 
 function initRevealObserver() {
@@ -98,11 +122,26 @@ function scrollToStudio(e) {
 }
 window.scrollToStudio = scrollToStudio;
 
+function goStartSearch(e) {
+  if (e) e.preventDefault();
+  if (state.activeTab !== "search") {
+    switchTab("search");
+    setTimeout(() => scrollToEl(null, "studioFormSection"), 260);
+  } else {
+    scrollToEl(null, "studioFormSection");
+  }
+}
+window.goStartSearch = goStartSearch;
+
 function moveTabIndicator() {
   const container = $("mainTabs");
   const indicator = $("tabIndicator");
   const activeBtn = container?.querySelector(".tab-btn.active");
-  if (!container || !indicator || !activeBtn) return;
+  if (!container || !indicator) return;
+  if (!activeBtn) {
+    indicator.style.opacity = "0";
+    return;
+  }
 
   const containerRect = container.getBoundingClientRect();
   const btnRect = activeBtn.getBoundingClientRect();
@@ -264,7 +303,7 @@ function setupImagePreview(inputId, wrapId, zoneId) {
 }
 
 async function loadSearches() {
-  const res = await fetch("/api/searches");
+  const res = await apiFetch("/api/searches");
   const rows = await res.json();
   state.searches = rows;
 
@@ -320,7 +359,7 @@ window.openSearchCatalog = function (searchId) {
 };
 
 window.closeSearchWatch = async function (searchId) {
-  await fetch(`/api/searches/${searchId}/close`, { method: "POST" });
+  await apiFetch(`/api/searches/${searchId}/close`, { method: "POST" });
   showToast(`המעקב היומי עבור בקשה #${searchId} נעצר.`);
   await loadSearches();
   await loadAuditAndQuarantine();
@@ -328,7 +367,7 @@ window.closeSearchWatch = async function (searchId) {
 
 window.runDailyNow = async function (searchId) {
   showToast(`מפעיל סריקה יומית עבור בקשה #${searchId}...`);
-  const res = await fetch(`/api/searches/${searchId}/run-daily`, { method: "POST" });
+  const res = await apiFetch(`/api/searches/${searchId}/run-daily`, { method: "POST" });
   const data = await res.json();
   if (data.ok) {
     showToast(
@@ -355,7 +394,7 @@ async function loadCatalog() {
   params.set("max_cost_ils", maxCost);
   params.set("sort_by", sortBy);
 
-  const res = await fetch(`/api/catalog?${params.toString()}`);
+  const res = await apiFetch(`/api/catalog?${params.toString()}`);
   const items = await res.json();
   state.catalog = items;
   $("catalogCountBadge").textContent = items.length;
@@ -553,7 +592,7 @@ window.stageItem = async function (itemId) {
   }
 
   try {
-    const res = await fetch("/api/stage-item", {
+    const res = await apiFetch("/api/stage-item", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ item_id: itemId }),
@@ -630,7 +669,8 @@ async function loadAuditAndQuarantine() {
 
   renderSystemHealth(meta.system_health);
   renderQuota(quota);
-  $("quarantineCountBadge").textContent = quar.length;
+  const qBadge = $("quarantineCountBadge");
+  if (qBadge) qBadge.textContent = quar.length;
   $("kpiQuarantined").textContent = quar.length;
   moveTabIndicator();
 
@@ -760,9 +800,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   $("exportCsvBtn").addEventListener("click", () => {
     const sid = $("filterSearchId").value;
-    window.location.href = sid
-      ? `/api/export/catalog.csv?search_id=${sid}`
-      : "/api/export/catalog.csv";
+    const qp = new URLSearchParams({ client_id: getClientId() });
+    if (sid) qp.set("search_id", sid);
+    window.location.href = `/api/export/catalog.csv?${qp.toString()}`;
   });
 
   $("searchForm").addEventListener("submit", async (e) => {
@@ -779,7 +819,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     try {
       const fd = new FormData(e.target);
-      const res = await fetch("/api/searches", { method: "POST", body: fd });
+      const res = await apiFetch("/api/searches", { method: "POST", body: fd });
       const data = await res.json();
       clearTimeout(t1);
       clearTimeout(t2);
@@ -832,7 +872,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   const params = new URLSearchParams(window.location.search);
   const urlSid = params.get("search_id");
   const urlTab = params.get("tab");
-  if (urlSid) {
+  if (window.location.pathname.replace(/\/+$/, "") === "/admin") {
+    switchTab("audit");
+  } else if (urlSid) {
     $("filterSearchId").value = urlSid;
     switchTab("catalog");
   } else if (urlTab) {

@@ -42,18 +42,10 @@
           <span>גלריה והדמיות</span>
           <span class="nav-badge" id="catalogCountBadge">0</span>
         </button>
-        <button class="tab-btn" data-tab="audit" role="tab" aria-selected="false">
-          <span>בקרת איכות ולוג</span>
-          <span class="nav-badge nav-badge-warn" id="quarantineCountBadge">0</span>
-        </button>
       </nav>
 
       <div class="nav-meta">
-        <div class="quota-pill" id="quotaPill" title="מעקב מכסת הדמיות חודשית (התראה אוטומטית ב-100 תמונות נותרות)">
-          <span class="dot-indicator" id="quotaDot"></span>
-          <span class="pill-label">הדמיות</span>
-          <strong class="num" id="quotaPillValue" dir="ltr">-- / --</strong>
-        </div>
+        <a href="#studioFormSection" class="btn btn-walnut btn-sm nav-cta" onclick="goStartSearch(event)">חיפוש מהיר</a>
       </div>
     </div>
   </header>
@@ -335,10 +327,18 @@
         <div class="wrap">
           <div class="section-row catalog-header reveal">
             <div>
-              <h2 class="section-headline">בקרת איכות ולוג.</h2>
-              <p class="section-sub-sm">ניטור חי של רכיבי הצינור, חיסכון ה-Cache, שערי האימות ותור החריגים.</p>
+              <h2 class="section-headline">מסוף ניטור, בקרת איכות ולוג.</h2>
+              <p class="section-sub-sm">תצוגת מפעיל ובודק (<span dir="ltr">/admin</span>): ניטור חי של רכיבי הצינור, מכסת הדמיות, חיסכון ה-Cache ותור החריגים.</p>
             </div>
-            <button id="refreshAuditBtn" class="btn btn-soft btn-sm">רענן נתונים</button>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <div class="quota-pill" id="quotaPill" title="מעקב מכסת הדמיות חודשית (התראה אוטומטית ב-100 תמונות נותרות)">
+                <span class="dot-indicator" id="quotaDot"></span>
+                <span class="pill-label">מכסת הדמיות</span>
+                <strong class="num" id="quotaPillValue" dir="ltr">-- / --</strong>
+              </div>
+              <button id="refreshAuditBtn" class="btn btn-soft btn-sm">רענן נתונים</button>
+              <button type="button" class="btn btn-walnut btn-sm" onclick="switchTab('search')">חזרה לאתר</button>
+            </div>
           </div>
 
           <div class="kpi-row reveal">
@@ -439,9 +439,9 @@
                   </tr>
                   <tr>
                     <td><strong>תהליך 2 (Python ETL + DSS)</strong></td>
-                    <td>חילוץ מצב, גודל וקומה מתיאור חופשי (Gemini 3.1 Flash-Lite)</td>
-                    <td>שליפת תמונה, מרחק Haversine, עלות הובלה, ציון 0–100 ומייל</td>
-                    <td>Pydantic Enum + Pillow + SHA-256 + Quarantine</td>
+                    <td>חילוץ מצב וגודל + השוואה חזותית לתמונת ההשראה (Gemini 3.1 Flash-Lite Vision)</td>
+                    <td>שליפת תמונה, ציון התאמה חזותי 0–100 (ללא מרחק), מרחק Haversine, עלות הובלה ומייל</td>
+                    <td>Pydantic Enum + אימות קטגוריה/נמסר + Pillow + SHA-256 + Quarantine</td>
                   </tr>
                   <tr>
                     <td><strong>תהליך 3 (Room Staging)</strong></td>
@@ -537,6 +537,8 @@
       <span>SecondHand RoomFit – קבוצה 14</span>
       <span class="footer-dot">·</span>
       <span>יסודות מערכות מידע (364-1-4141) – אוניברסיטת בן-גוריון בנגב</span>
+      <span class="footer-dot">·</span>
+      <a href="/admin" class="footer-admin-link" onclick="switchTab('audit'); return false;">מסוף ניטור ובקרת איכות (למפעיל ולבודק)</a>
     </div>
   </footer>
 
