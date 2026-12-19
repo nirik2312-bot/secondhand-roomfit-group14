@@ -58,6 +58,11 @@ def isolated_env(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(process3_stager, "STAGED_DIR", test_staged)
 
     monkeypatch.setenv("GEMINI_API_KEY", "test-fake-key")
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "test-cf-account")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "test-cf-token")
+    monkeypatch.setenv("CLOUDFLARE_IMAGE_MODEL", "@cf/black-forest-labs/flux-2-klein-4b")
+    monkeypatch.setenv("CLOUDFLARE_FALLBACK_MODEL", "@cf/black-forest-labs/flux-2-klein-9b")
+    monkeypatch.setenv("ENABLE_GEMINI_IMAGE", "false")
     monkeypatch.setenv("MAKE_WEBHOOK_URL", "")
     monkeypatch.setenv("MONTHLY_IMAGE_LIMIT", "290")
     monkeypatch.setenv("IMAGE_ALERT_THRESHOLD_REMAINING", "100")
@@ -268,13 +273,13 @@ def test_process3_retries_then_succeeds_and_caches_second_click(isolated_env):
     # Simulate 2 transient failures (503, 429) then success on attempt 3!
     with patch.object(
         process3_stager,
-        "_call_gemini_image_once",
+        "_call_cloudflare_flux_once",
         side_effect=[
-            (None, 503, "HTTP_503"),
-            (None, 429, "HTTP_429"),
+            (None, 503, "CF_HTTP_503"),
+            (None, 429, "CF_HTTP_429"),
             (good_png, 200, "OK"),
         ],
-    ) as mock_gemini:
+    ) as mock_cf:
         first = process3_stager.run_process3_stage_item(
             item_id,
             db_path=isolated_env["db"],
@@ -284,13 +289,13 @@ def test_process3_retries_then_succeeds_and_caches_second_click(isolated_env):
 
     assert first["ok"] is True
     assert first["cache_hit"] is False
-    assert first["provider_used"] == "gemini_image"
+    assert first["provider_used"] == "cloudflare_flux2"
     assert first["retries_used"] == 2
     assert sleeps == [2, 5]
-    assert mock_gemini.call_count == 3
+    assert mock_cf.call_count == 3
 
     # SECOND CLICK on same item -> MUST hit deterministic Cache (0 API calls, exact same URL!)
-    with patch.object(process3_stager, "_call_gemini_image_once") as mock_gemini_2:
+    with patch.object(process3_stager, "_call_cloudflare_flux_once") as mock_cf_2:
         second = process3_stager.run_process3_stage_item(
             item_id,
             db_path=isolated_env["db"],
@@ -301,7 +306,7 @@ def test_process3_retries_then_succeeds_and_caches_second_click(isolated_env):
     assert second["cache_hit"] is True
     assert second["provider_used"] == "cache"
     assert second["staged_image_url"] == first["staged_image_url"]
-    assert mock_gemini_2.call_count == 0
+    assert mock_cf_2.call_count == 0
     assert second["quota"]["gemini_used"] == 1
     assert second["quota"]["cache_hits_saved"] == 1
 
@@ -327,10 +332,16 @@ def test_process3_fallback_after_3_gemini_failures_and_pillow_blank_gate(isolate
         )
         item_id = int(cur.lastrowid)
 
-    # First test: Pillow gate rejects solid-white blank image (does NOT cache it!)
-    with (
-        patch.object(process3_stager, "_call_gemini_image_once", return_value=(None, 503, "HTTP_503")),
-        patch.object(process3_stager, "_call_pollinations_fallback", return_value=(_make_blank_image(), "OK")),
+    # First test: Primary (4b) fails 3 times -> Fallback (9b) returns blank -> Pillow gate MUST reject!
+    with patch.object(
+        process3_stager,
+        "_call_cloudflare_flux_once",
+        side_effect=[
+            (None, 503, "CF_HTTP_503"),
+            (None, 503, "CF_HTTP_503"),
+            (None, 503, "CF_HTTP_503"),
+            (_make_blank_image(), 200, "OK"),
+        ],
     ):
         bad = process3_stager.run_process3_stage_item(
             item_id,
@@ -341,22 +352,27 @@ def test_process3_fallback_after_3_gemini_failures_and_pillow_blank_gate(isolate
     assert bad["ok"] is False
     assert "BLANK_OR_SOLID_IMAGE" in bad["error"] or "FILE_TOO_SMALL" in bad["error"]
 
-    # Second test: Gemini fails 3 times -> Pollinations fallback returns valid image -> succeeds!
+    # Second test: Primary (4b) fails 3 times -> Fallback (9b) returns valid image -> succeeds!
     valid_fb = _make_sample_image((10, 90, 100), (200, 150, 90), size=(512, 512))
-    with (
-        patch.object(process3_stager, "_call_gemini_image_once", return_value=(None, 503, "HTTP_503")) as m_gem,
-        patch.object(process3_stager, "_call_pollinations_fallback", return_value=(valid_fb, "OK")) as m_pol,
-    ):
+    with patch.object(
+        process3_stager,
+        "_call_cloudflare_flux_once",
+        side_effect=[
+            (None, 503, "CF_HTTP_503"),
+            (None, 503, "CF_HTTP_503"),
+            (None, 503, "CF_HTTP_503"),
+            (valid_fb, 200, "OK"),
+        ],
+    ) as m_cf:
         ok_res = process3_stager.run_process3_stage_item(
             item_id,
             db_path=isolated_env["db"],
             staged_dir=isolated_env["staged"],
             sleep_fn=lambda _: None,
         )
-    assert m_gem.call_count == 3
-    assert m_pol.call_count == 1
+    assert m_cf.call_count == 4
     assert ok_res["ok"] is True
-    assert ok_res["provider_used"] == "pollinations_fallback"
+    assert ok_res["provider_used"] == "cloudflare_flux2_fallback"
 
 
 def test_quota_alert_triggers_at_100_remaining_once_per_month(isolated_env, monkeypatch):
@@ -368,7 +384,7 @@ def test_quota_alert_triggers_at_100_remaining_once_per_month(isolated_env, monk
     prod_img = isolated_env["uploads"] / "prod_q.png"
     prod_img.write_bytes(_make_sample_image())
 
-    # Seed 4 previous successful Gemini images this month (remaining = 101 -> no alert yet)
+    # Seed 4 previous successful staging images this month (remaining = 101 -> no alert yet)
     for i in range(4):
         db.log_audit(
             run_id=f"SEED-{i}",
@@ -376,7 +392,7 @@ def test_quota_alert_triggers_at_100_remaining_once_per_month(isolated_env, monk
             process_name="Process3_RoomStaging",
             trigger_source="ui_button_click",
             status="SUCCESS",
-            provider_used="gemini_image",
+            provider_used="cloudflare_flux2",
             cache_hit=False,
             db_path=isolated_env["db"],
         )
@@ -405,7 +421,7 @@ def test_quota_alert_triggers_at_100_remaining_once_per_month(isolated_env, monk
 
     valid_img = _make_sample_image((50, 80, 180), (220, 200, 100), size=(512, 384))
     with (
-        patch.object(process3_stager, "_call_gemini_image_once", return_value=(valid_img, 200, "OK")),
+        patch.object(process3_stager, "_call_cloudflare_flux_once", return_value=(valid_img, 200, "OK")),
         patch.object(process3_stager, "notify_quota_warning", return_value={"sent": True, "reason": "OK"}) as mock_mail,
     ):
         r5 = process3_stager.run_process3_stage_item(
@@ -433,7 +449,7 @@ def test_full_api_end_to_end_flow(isolated_env):
 
     # 2. Submit new search inside Web App (replaces Google Forms)
     img_bytes = _make_sample_image()
-    with patch.object(main, "run_local_live_scan", return_value=[]):
+    with patch.object(main, "run_local_live_scan_with_diagnostics", return_value=([], "agora=OK(0) | lemesira=OK(0)")):
         resp = client.post(
             "/api/searches",
             data={
@@ -663,10 +679,55 @@ def test_corrupted_cache_file_auto_regenerates(isolated_env):
     bad_cache.write_bytes(b"corrupted!")
 
     good_png = _make_sample_image((30, 100, 170), (220, 190, 100), size=(512, 384))
-    with patch.object(process3_stager, "_call_gemini_image_once", return_value=(good_png, 200, "OK")):
+    with patch.object(process3_stager, "_call_cloudflare_flux_once", return_value=(good_png, 200, "OK")):
         res = process3_stager.run_process3_stage_item(
             item_id, db_path=isolated_env["db"], staged_dir=isolated_env["staged"]
         )
     assert res["ok"] is True
     assert res["cache_hit"] is False
     assert bad_cache.stat().st_size >= 4_000
+
+
+def test_israel_timezone_agora_cdn_passthrough_and_cloud_sync(isolated_env, monkeypatch):
+    # 1. Timestamps MUST use Israel offset (+02:00 or +03:00), never UTC +00:00
+    ts = db.utc_now_iso()
+    assert ts.endswith("+02:00") or ts.endswith("+03:00"), f"Expected Israel TZ, got {ts}"
+
+    # 2. Agora CDN cloud geo-block passthrough
+    class _Resp403:
+        status_code = 403
+        content = b""
+
+    with patch("app.process2_enricher.requests.get", return_value=_Resp403()):
+        ok, reason, resolved = process2_enricher.verify_image_url_reachable(
+            "https://cdn.agora.co.il/deals_images/2026-12/3246981.jpg?v=1"
+        )
+    assert ok is True
+    assert reason == "AGORA_CDN_PASSTHROUGH"
+    assert "cdn.agora.co.il/deals_images/" in resolved
+
+    # 3. Supabase backup/restore mock check
+    from app import cloud_persistence
+
+    monkeypatch.setenv("SUPABASE_URL", "https://demo.supabase.co")
+    monkeypatch.setenv("SUPABASE_KEY", "fake-service-key")
+    uploaded: dict[str, bytes] = {}
+
+    def _fake_up(remote_path, data, content_type="application/octet-stream"):
+        uploaded[remote_path] = data
+        return f"https://demo.supabase.co/storage/v1/object/public/furniture-media/{remote_path}"
+
+    with patch.object(cloud_persistence, "upload_bytes_to_supabase", side_effect=_fake_up):
+        assert cloud_persistence.backup_db_to_cloud(isolated_env["db"]) is True
+    assert "state/furniture_hub.db" in uploaded
+    assert uploaded["state/furniture_hub.db"].startswith(b"SQLite format 3")
+
+    # Restore onto a brand-new path (simulating Render cold container boot!)
+    cold_db = isolated_env["db"].parent / "cold_restored.db"
+    with patch.object(
+        cloud_persistence,
+        "download_bytes_from_supabase",
+        return_value=uploaded["state/furniture_hub.db"],
+    ):
+        assert cloud_persistence.restore_db_from_cloud(cold_db) is True
+    assert cold_db.exists() and cold_db.stat().st_size > 0
