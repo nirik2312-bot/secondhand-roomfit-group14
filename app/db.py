@@ -60,6 +60,7 @@ def init_db(db_path: Path | None = None) -> None:
             """
             CREATE TABLE IF NOT EXISTS search_requests (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_id TEXT NOT NULL DEFAULT '',
                 furniture_type TEXT NOT NULL,
                 city TEXT NOT NULL,
                 max_cost_ils INTEGER DEFAULT 500,
@@ -163,6 +164,9 @@ def init_db(db_path: Path | None = None) -> None:
         for col_name in ("color_match", "shape_match", "material_style_match"):
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE catalog_items ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
+        search_cols = {r["name"] for r in conn.execute("PRAGMA table_info(search_requests)").fetchall()}
+        if "client_id" not in search_cols:
+            conn.execute("ALTER TABLE search_requests ADD COLUMN client_id TEXT NOT NULL DEFAULT ''")
 
 
 def log_audit(

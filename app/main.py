@@ -125,6 +125,7 @@ def health_check() -> dict[str, Any]:
 
 
 @app.get("/", include_in_schema=False)
+@app.get("/admin", include_in_schema=False)
 def serve_index() -> FileResponse:
     return FileResponse(str(STATIC_DIR / "index.html"))
 
@@ -157,16 +158,31 @@ def api_quota_status() -> dict[str, Any]:
 
 
 @app.get("/api/searches")
-def list_searches() -> list[dict[str, Any]]:
+def list_searches(
+    x_client_id: Optional[str] = Header(default=None),
+) -> list[dict[str, Any]]:
+    cid = (x_client_id or "").strip()
     with get_conn() as conn:
-        rows = conn.execute(
-            """
-            SELECT s.*,
-                   (SELECT COUNT(*) FROM catalog_items c WHERE c.search_id = s.id) AS items_count
-            FROM search_requests s
-            ORDER BY s.id DESC
-            """
-        ).fetchall()
+        if cid:
+            rows = conn.execute(
+                """
+                SELECT s.*,
+                       (SELECT COUNT(*) FROM catalog_items c WHERE c.search_id = s.id) AS items_count
+                FROM search_requests s
+                WHERE s.client_id = ?
+                ORDER BY s.id DESC
+                """,
+                (cid,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT s.*,
+                       (SELECT COUNT(*) FROM catalog_items c WHERE c.search_id = s.id) AS items_count
+                FROM search_requests s
+                ORDER BY s.id DESC
+                """
+            ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -205,8 +221,10 @@ def create_search(
     user_email: str = Form(""),
     inspiration_image: UploadFile = File(...),
     room_image: UploadFile = File(...),
+    x_client_id: Optional[str] = Header(default=None),
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
+    cid = (x_client_id or "").strip()[:80]
     if furniture_type not in FURNITURE_TYPES:
         raise HTTPException(status_code=400, detail="סוג רהיט אינו ברשימה המאושרת")
     norm_city = normalize_city(city)
@@ -225,12 +243,13 @@ def create_search(
         cur = conn.execute(
             """
             INSERT INTO search_requests (
-                furniture_type, city, max_cost_ils, user_email,
+                client_id, furniture_type, city, max_cost_ils, user_email,
                 inspiration_image_path, room_image_path, room_image_hash,
                 status, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Active', ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Active', ?)
             """,
             (
+                cid,
                 furniture_type,
                 norm_city,
                 int(max_cost_ils),
@@ -326,13 +345,23 @@ def create_search(
 
 
 @app.post("/api/searches/{search_id}/close")
-def close_search(search_id: int) -> dict[str, Any]:
+def close_search(
+    search_id: int,
+    x_client_id: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
     """Stops daily automatic tracking once the user marks 'מצאתי – עצור מעקב יומי'."""
+    cid = (x_client_id or "").strip()
     with get_conn() as conn:
-        cur = conn.execute(
-            "UPDATE search_requests SET status = 'Closed' WHERE id = ?",
-            (search_id,),
-        )
+        if cid:
+            cur = conn.execute(
+                "UPDATE search_requests SET status = 'Closed' WHERE id = ? AND client_id = ?",
+                (search_id, cid),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE search_requests SET status = 'Closed' WHERE id = ?",
+                (search_id,),
+            )
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="בקשת החיפוש לא נמצאה")
     log_audit(
@@ -348,12 +377,22 @@ def close_search(search_id: int) -> dict[str, Any]:
 
 
 @app.post("/api/searches/{search_id}/run-daily")
-def trigger_daily_scan(search_id: int) -> dict[str, Any]:
+def trigger_daily_scan(
+    search_id: int,
+    x_client_id: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
     """
     Runs a daily-watch pass for an Active search (called by cron/Make 20:00 or tester button).
     """
+    cid = (x_client_id or "").strip()
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM search_requests WHERE id = ?", (search_id,)).fetchone()
+        if cid:
+            row = conn.execute(
+                "SELECT * FROM search_requests WHERE id = ? AND client_id = ?",
+                (search_id, cid),
+            ).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM search_requests WHERE id = ?", (search_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="בקשת החיפוש לא נמצאה")
         req = dict(row)
@@ -435,10 +474,14 @@ def _query_catalog(
     max_cost_ils: Optional[int] = None,
     site: Optional[str] = None,
     sort_by: str = "fit_score",
+    client_id: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     where = ["1=1"]
     params: list[Any] = []
 
+    if client_id:
+        where.append("s.client_id = ?")
+        params.append(client_id)
     if search_id is not None:
         where.append("c.search_id = ?")
         params.append(search_id)
@@ -489,20 +532,38 @@ def get_catalog(
     max_cost_ils: Optional[int] = Query(default=None),
     site: Optional[str] = Query(default=None),
     sort_by: str = Query(default="fit_score"),
+    x_client_id: Optional[str] = Header(default=None),
 ) -> list[dict[str, Any]]:
-    """Deterministic filter & sort query for the Web App gallery."""
+    """Deterministic filter & sort query for the Web App gallery (scoped to user session)."""
     return _query_catalog(
         search_id=search_id,
         max_distance_km=max_distance_km,
         max_cost_ils=max_cost_ils,
         site=site,
         sort_by=sort_by,
+        client_id=(x_client_id or "").strip() or None,
     )
 
 
 @app.post("/api/stage-item")
-def api_stage_item(req: StageItemRequest) -> JSONResponse:
+def api_stage_item(
+    req: StageItemRequest,
+    x_client_id: Optional[str] = Header(default=None),
+) -> JSONResponse:
     """Process 3: On-demand Room Staging with deterministic Cache, 3x Retry, Fallback & Quota Alert."""
+    cid = (x_client_id or "").strip()
+    if cid:
+        with get_conn() as conn:
+            owned = conn.execute(
+                """
+                SELECT c.id FROM catalog_items c
+                JOIN search_requests s ON c.search_id = s.id
+                WHERE c.id = ? AND s.client_id = ?
+                """,
+                (req.item_id, cid),
+            ).fetchone()
+        if not owned:
+            raise HTTPException(status_code=404, detail="הפריט לא נמצא בחשבון שלך")
     try:
         result = run_process3_stage_item(req.item_id)
         code = 200 if result.get("ok") else 422
@@ -532,9 +593,14 @@ def get_quarantine(limit: int = Query(default=100, le=500)) -> list[dict[str, An
 
 
 @app.get("/api/export/catalog.csv")
-def export_catalog_csv(search_id: Optional[int] = Query(default=None)) -> StreamingResponse:
-    """Downloads verified Catalog_Items as UTF-8-SIG Hebrew Excel-ready CSV."""
-    items = _query_catalog(search_id=search_id)
+def export_catalog_csv(
+    search_id: Optional[int] = Query(default=None),
+    client_id: Optional[str] = Query(default=None),
+    x_client_id: Optional[str] = Header(default=None),
+) -> StreamingResponse:
+    """Downloads verified Catalog_Items as UTF-8-SIG Hebrew Excel-ready CSV (scoped to user session)."""
+    cid = (x_client_id or client_id or "").strip() or None
+    items = _query_catalog(search_id=search_id, client_id=cid)
     buf = io.StringIO()
     buf.write("\ufeff")  # UTF-8 BOM for clean Hebrew in Excel
     fieldnames = [
