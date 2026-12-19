@@ -1,0 +1,320 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Generator, Optional
+
+from app.config import DB_PATH
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def current_year_month() -> str:
+    return datetime.now().strftime("%Y-%m")
+
+
+def sha256_text(value: str) -> str:
+    return hashlib.sha256(value.strip().lower().encode("utf-8")).hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+@contextmanager
+def get_conn(db_path: Path | None = None) -> Generator[sqlite3.Connection, None, None]:
+    path = db_path or DB_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=20.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA busy_timeout = 15000;")
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db(db_path: Path | None = None) -> None:
+    with get_conn(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS search_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                furniture_type TEXT NOT NULL,
+                city TEXT NOT NULL,
+                max_cost_ils INTEGER DEFAULT 500,
+                user_email TEXT DEFAULT '',
+                inspiration_image_path TEXT NOT NULL,
+                room_image_path TEXT NOT NULL,
+                room_image_hash TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'Active',
+                created_at TEXT NOT NULL,
+                last_run_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS raw_matches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                search_id INTEGER NOT NULL,
+                source_site TEXT NOT NULL,
+                title TEXT NOT NULL,
+                raw_city TEXT DEFAULT '',
+                style_match_level TEXT DEFAULT 'בינונית',
+                listing_url TEXT NOT NULL,
+                url_hash TEXT NOT NULL,
+                trigger_source TEXT NOT NULL DEFAULT 'make_webhook',
+                received_at TEXT NOT NULL,
+                FOREIGN KEY (search_id) REFERENCES search_requests(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS catalog_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                search_id INTEGER NOT NULL,
+                source_site TEXT NOT NULL,
+                title TEXT NOT NULL,
+                city TEXT NOT NULL,
+                neighborhood TEXT DEFAULT '',
+                listing_url TEXT NOT NULL,
+                url_hash TEXT NOT NULL,
+                image_url TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                short_summary_he TEXT DEFAULT '',
+                item_condition TEXT NOT NULL DEFAULT 'לא צוין',
+                size_class TEXT NOT NULL DEFAULT 'בינוני',
+                floor_no_elevator INTEGER NOT NULL DEFAULT 0,
+                style_match_level TEXT NOT NULL DEFAULT 'בינונית',
+                price_ils INTEGER NOT NULL DEFAULT 0,
+                distance_km REAL NOT NULL DEFAULT 0.0,
+                estimated_delivery_ils INTEGER NOT NULL DEFAULT 0,
+                total_cost_ils INTEGER NOT NULL DEFAULT 0,
+                fit_score INTEGER NOT NULL DEFAULT 50,
+                staged_image_path TEXT DEFAULT '',
+                staged_provider TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(search_id, url_hash),
+                FOREIGN KEY (search_id) REFERENCES search_requests(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS quarantine (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                search_id INTEGER,
+                process_name TEXT NOT NULL,
+                source_site TEXT DEFAULT '',
+                listing_url TEXT DEFAULT '',
+                title TEXT DEFAULT '',
+                rejection_reason TEXT NOT NULL,
+                raw_payload TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pipeline_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                search_id INTEGER,
+                process_name TEXT NOT NULL,
+                trigger_source TEXT NOT NULL,
+                status TEXT NOT NULL,
+                provider_used TEXT DEFAULT '',
+                cache_hit INTEGER NOT NULL DEFAULT 0,
+                retries_used INTEGER NOT NULL DEFAULT 0,
+                items_in INTEGER NOT NULL DEFAULT 0,
+                items_approved INTEGER NOT NULL DEFAULT 0,
+                items_quarantined INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                details TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS quota_alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                year_month TEXT NOT NULL UNIQUE,
+                used_count INTEGER NOT NULL,
+                remaining_count INTEGER NOT NULL,
+                limit_count INTEGER NOT NULL,
+                email_sent INTEGER NOT NULL DEFAULT 0,
+                alerted_at TEXT NOT NULL
+            );
+            """
+        )
+
+
+def log_audit(
+    *,
+    run_id: str,
+    process_name: str,
+    trigger_source: str,
+    status: str,
+    search_id: Optional[int] = None,
+    provider_used: str = "",
+    cache_hit: bool = False,
+    retries_used: int = 0,
+    items_in: int = 0,
+    items_approved: int = 0,
+    items_quarantined: int = 0,
+    duration_ms: int = 0,
+    details: str = "",
+    db_path: Path | None = None,
+) -> int:
+    with get_conn(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO pipeline_audit_log (
+                run_id, search_id, process_name, trigger_source, status,
+                provider_used, cache_hit, retries_used,
+                items_in, items_approved, items_quarantined,
+                duration_ms, details, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                search_id,
+                process_name,
+                trigger_source,
+                status,
+                provider_used,
+                1 if cache_hit else 0,
+                retries_used,
+                items_in,
+                items_approved,
+                items_quarantined,
+                duration_ms,
+                details,
+                utc_now_iso(),
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def add_quarantine(
+    *,
+    process_name: str,
+    rejection_reason: str,
+    search_id: Optional[int] = None,
+    source_site: str = "",
+    listing_url: str = "",
+    title: str = "",
+    raw_payload: Any = None,
+    db_path: Path | None = None,
+) -> int:
+    payload_str = (
+        json.dumps(raw_payload, ensure_ascii=False)
+        if raw_payload is not None and not isinstance(raw_payload, str)
+        else (raw_payload or "")
+    )
+    with get_conn(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO quarantine (
+                search_id, process_name, source_site, listing_url,
+                title, rejection_reason, raw_payload, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                search_id,
+                process_name,
+                source_site,
+                listing_url,
+                title,
+                rejection_reason,
+                payload_str[:2000],
+                utc_now_iso(),
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def get_monthly_image_usage(
+    year_month: Optional[str] = None,
+    db_path: Path | None = None,
+) -> dict[str, int]:
+    """Deterministically counts non-cached Gemini Image calls & cache hits for YYYY-MM."""
+    ym = year_month or current_year_month()
+    like_prefix = f"{ym}%"
+    with get_conn(db_path) as conn:
+        used_row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM pipeline_audit_log
+            WHERE process_name = 'Process3_RoomStaging'
+              AND status = 'SUCCESS'
+              AND cache_hit = 0
+              AND provider_used = 'gemini_image'
+              AND created_at LIKE ?
+            """,
+            (like_prefix,),
+        ).fetchone()
+        fallback_row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM pipeline_audit_log
+            WHERE process_name = 'Process3_RoomStaging'
+              AND status = 'SUCCESS'
+              AND cache_hit = 0
+              AND provider_used = 'pollinations_fallback'
+              AND created_at LIKE ?
+            """,
+            (like_prefix,),
+        ).fetchone()
+        cache_row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM pipeline_audit_log
+            WHERE process_name = 'Process3_RoomStaging'
+              AND status = 'SUCCESS'
+              AND cache_hit = 1
+              AND created_at LIKE ?
+            """,
+            (like_prefix,),
+        ).fetchone()
+        alert_row = conn.execute(
+            "SELECT * FROM quota_alerts WHERE year_month = ?",
+            (ym,),
+        ).fetchone()
+
+    return {
+        "year_month": ym,
+        "gemini_used": int(used_row["cnt"]) if used_row else 0,
+        "fallback_used": int(fallback_row["cnt"]) if fallback_row else 0,
+        "cache_hits_saved": int(cache_row["cnt"]) if cache_row else 0,
+        "already_alerted": bool(alert_row),
+    }
+
+
+def record_quota_alert(
+    *,
+    year_month: str,
+    used_count: int,
+    remaining_count: int,
+    limit_count: int,
+    email_sent: bool,
+    db_path: Path | None = None,
+) -> bool:
+    """Records one-time monthly quota warning. Returns True if newly inserted."""
+    with get_conn(db_path) as conn:
+        existing = conn.execute(
+            "SELECT id FROM quota_alerts WHERE year_month = ?",
+            (year_month,),
+        ).fetchone()
+        if existing:
+            return False
+        conn.execute(
+            """
+            INSERT INTO quota_alerts (
+                year_month, used_count, remaining_count, limit_count, email_sent, alerted_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                year_month,
+                used_count,
+                remaining_count,
+                limit_count,
+                1 if email_sent else 0,
+                utc_now_iso(),
+            ),
+        )
+        return True

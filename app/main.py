@@ -1,0 +1,561 @@
+from __future__ import annotations
+
+import csv
+import io
+import re
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+import requests
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps
+from pydantic import BaseModel, ValidationError
+
+from app.agora_lamesira_scanner import run_local_live_scan
+from app.cities import UI_CITIES, calculate_fit_score_breakdown, normalize_city
+from app.config import (
+    BASE_DIR,
+    FURNITURE_TYPES,
+    STAGED_DIR,
+    UPLOADS_DIR,
+    get_settings,
+)
+from app.db import (
+    add_quarantine,
+    get_conn,
+    init_db,
+    log_audit,
+    sha256_bytes,
+    utc_now_iso,
+)
+from app.process2_enricher import RawMatchInput, RawMatchesWebhookPayload, run_process2_enrich
+from app.process3_stager import get_quota_status, run_process3_stage_item
+
+init_db()
+
+app = FastAPI(
+    title="SecondHand RoomFit – FurnitureHub Part B",
+    description="מערכת מידע משולבת לאיתור רהיטי יד שנייה, אימות דטרמיניסטי, ניקוד והדמיה בחלל האמיתי",
+    version="1.0.0",
+)
+
+STATIC_DIR = BASE_DIR / "static"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.mount("/media/uploads", StaticFiles(directory=str(UPLOADS_DIR)), name="uploads")
+app.mount("/media/staged", StaticFiles(directory=str(STAGED_DIR)), name="staged")
+
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB deterministic cap
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Prevents raw server crashes / stacktraces; logs cleanly and returns safe Hebrew JSON."""
+    log_audit(
+        run_id=f"ERR-{uuid.uuid4().hex[:6]}",
+        process_name="ServerGuard",
+        trigger_source=str(request.url.path),
+        status="ERROR",
+        details=f"{type(exc).__name__}: {exc}"[:400],
+    )
+    return JSONResponse(
+        status_code=500,
+        content={"ok": False, "detail": "אירעה תקלה בלתי צפויה בשרת. האירוע תועד בלוג המערכת."},
+    )
+
+
+class StageItemRequest(BaseModel):
+    item_id: int
+
+
+def _save_upload(upload: UploadFile, prefix: str) -> tuple[str, str]:
+    """
+    Deterministic upload gate:
+    1. Rejects empty or >10MB files
+    2. Verifies real decodable image with Pillow (blocks .txt/.pdf/.exe disguised as .jpg)
+    3. Auto-transposes phone EXIF orientation and normalizes size <= 1600px
+    """
+    raw = upload.file.read(MAX_UPLOAD_BYTES + 1)
+    if not raw:
+        raise HTTPException(status_code=400, detail="קובץ התמונה ריק.")
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail="גודל התמונה חורג מהמותר (מקסימום 10MB).")
+
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            img.verify()
+        with Image.open(io.BytesIO(raw)) as img:
+            fixed = ImageOps.exif_transpose(img).convert("RGB")
+            fixed.thumbnail((1600, 1600))
+            out_buf = io.BytesIO()
+            fixed.save(out_buf, format="JPEG", quality=88)
+            normalized_bytes = out_buf.getvalue()
+    except Exception as exc:
+        add_quarantine(
+            process_name="UploadValidationGate",
+            title=upload.filename or prefix,
+            rejection_reason=f"INVALID_UPLOADED_IMAGE:{exc}",
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="הקובץ שהועלה אינו תמונה תקינה (נדרש JPG, PNG או WebP תקין).",
+        ) from exc
+
+    file_hash = sha256_bytes(normalized_bytes)
+    fname = f"{prefix}_{file_hash}.jpg"
+    dest = UPLOADS_DIR / fname
+    dest.write_bytes(normalized_bytes)
+    return f"/media/uploads/{fname}", file_hash
+
+
+@app.get("/api/health")
+def health_check() -> dict[str, Any]:
+    with get_conn() as conn:
+        conn.execute("SELECT 1").fetchone()
+    return {"status": "ok", "database": "connected", "timestamp": utc_now_iso()}
+
+
+@app.get("/", include_in_schema=False)
+def serve_index() -> FileResponse:
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+@app.get("/api/meta")
+def get_meta() -> dict[str, Any]:
+    settings = get_settings()
+    return {
+        "furniture_types": FURNITURE_TYPES,
+        "cities": UI_CITIES,
+        "make_connected": bool(settings["MAKE_WEBHOOK_URL"]),
+        "gemini_configured": bool(settings["GEMINI_API_KEY"]),
+        "system_health": {
+            "database": "Supabase PostgreSQL" if settings["SUPABASE_URL"] else "SQLite (מקומי – מוכן ל-Supabase)",
+            "make_webhook": bool(settings["MAKE_WEBHOOK_URL"]),
+            "gemini_text_model": settings["GEMINI_TEXT_MODEL"],
+            "gemini_image_model": settings["GEMINI_IMAGE_MODEL"],
+            "gemini_key_set": bool(settings["GEMINI_API_KEY"]),
+            "pollinations_key_set": bool(settings["POLLINATIONS_API_KEY"]),
+            "smtp_configured": bool(settings["SMTP_USER"] and settings["SMTP_PASSWORD"]),
+        },
+        "quota": get_quota_status(),
+    }
+
+
+@app.get("/api/quota-status")
+def api_quota_status() -> dict[str, Any]:
+    return get_quota_status()
+
+
+@app.get("/api/searches")
+def list_searches() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT s.*,
+                   (SELECT COUNT(*) FROM catalog_items c WHERE c.search_id = s.id) AS items_count
+            FROM search_requests s
+            ORDER BY s.id DESC
+            """
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/active-requests")
+def list_active_requests(
+    x_webhook_secret: Optional[str] = Header(default=None),
+) -> list[dict[str, Any]]:
+    """Called by Daniel's Make daily 20:00 scheduler to pull Active search requests."""
+    settings = get_settings()
+    if x_webhook_secret and x_webhook_secret != settings["WEBHOOK_SHARED_SECRET"]:
+        raise HTTPException(status_code=401, detail="Invalid webhook secret")
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, furniture_type, city, max_cost_ils, user_email,
+                   inspiration_image_path, status, created_at, last_run_at
+            FROM search_requests
+            WHERE status = 'Active'
+            ORDER BY id ASC
+            """
+        ).fetchall()
+    base = settings["PUBLIC_BASE_URL"]
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["inspiration_image_url"] = f"{base}{d['inspiration_image_path']}"
+        out.append(d)
+    return out
+
+
+@app.post("/api/searches")
+def create_search(
+    furniture_type: str = Form(...),
+    city: str = Form(...),
+    max_cost_ils: int = Form(500),
+    user_email: str = Form(""),
+    inspiration_image: UploadFile = File(...),
+    room_image: UploadFile = File(...),
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    if furniture_type not in FURNITURE_TYPES:
+        raise HTTPException(status_code=400, detail="סוג רהיט אינו ברשימה המאושרת")
+    norm_city = normalize_city(city)
+    if not norm_city:
+        raise HTTPException(status_code=400, detail="עיר אינה מזוהה בטבלת היישובים")
+    if max_cost_ils < 0 or max_cost_ils > 10000:
+        raise HTTPException(status_code=400, detail="תקציב ההובלה חייב להיות בין 0 ל-10,000 ש\"ח")
+    clean_email = user_email.strip()
+    if clean_email and not EMAIL_RE.match(clean_email):
+        raise HTTPException(status_code=400, detail="כתובת המייל שהוזנה אינה תקינה")
+
+    insp_url, _ = _save_upload(inspiration_image, "insp")
+    room_url, room_hash = _save_upload(room_image, "room")
+
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO search_requests (
+                furniture_type, city, max_cost_ils, user_email,
+                inspiration_image_path, room_image_path, room_image_hash,
+                status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Active', ?)
+            """,
+            (
+                furniture_type,
+                norm_city,
+                int(max_cost_ils),
+                user_email.strip(),
+                insp_url,
+                room_url,
+                room_hash,
+                utc_now_iso(),
+            ),
+        )
+        search_id = int(cur.lastrowid)
+
+    settings = get_settings()
+    run_id = f"P1-{uuid.uuid4().hex[:8]}"
+    pipeline_mode = "make_webhook"
+    enrich_summary: Optional[dict[str, Any]] = None
+
+    if settings["MAKE_WEBHOOK_URL"]:
+        # Production path: fire Daniel's Make Process 1 via Instant Custom Webhook
+        make_payload = {
+            "search_id": search_id,
+            "furniture_type": furniture_type,
+            "city": norm_city,
+            "max_cost_ils": int(max_cost_ils),
+            "user_email": user_email.strip(),
+            "inspiration_image_url": f"{settings['PUBLIC_BASE_URL']}{insp_url}",
+            "callback_url": f"{settings['PUBLIC_BASE_URL']}/api/webhook/raw-matches",
+            "trigger_source": "web_app_submit",
+        }
+        try:
+            r = requests.post(
+                settings["MAKE_WEBHOOK_URL"],
+                json=make_payload,
+                headers={"X-Webhook-Secret": settings["WEBHOOK_SHARED_SECRET"]},
+                timeout=15,
+            )
+            log_audit(
+                run_id=run_id,
+                search_id=search_id,
+                process_name="Process1_MakeTrigger",
+                trigger_source="web_app_submit",
+                status="DISPATCHED" if r.status_code < 400 else "FAILED",
+                provider_used="make_webhook",
+                duration_ms=int((time.perf_counter() - t0) * 1000),
+                details=f"http_status={r.status_code}",
+            )
+        except Exception as exc:
+            log_audit(
+                run_id=run_id,
+                search_id=search_id,
+                process_name="Process1_MakeTrigger",
+                trigger_source="web_app_submit",
+                status="FAILED",
+                provider_used="make_webhook",
+                duration_ms=int((time.perf_counter() - t0) * 1000),
+                details=str(exc),
+            )
+    else:
+        # Local test mode when Make Webhook isn't connected yet: live Agora + Lamesira scan -> Process 2
+        pipeline_mode = "local_live_scan"
+        live_matches = run_local_live_scan(furniture_type, norm_city)
+        log_audit(
+            run_id=run_id,
+            search_id=search_id,
+            process_name="Process1_LocalScan",
+            trigger_source="web_app_submit",
+            status="SUCCESS",
+            provider_used="agora_lamesira_http",
+            items_in=len(live_matches),
+            items_approved=len(live_matches),
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+            details="Local live scan (Make webhook not set in .env)",
+        )
+        if live_matches:
+            enrich_summary = run_process2_enrich(
+                RawMatchesWebhookPayload(
+                    search_id=search_id,
+                    trigger_source="web_app_submit",
+                    matches=live_matches,
+                )
+            )
+
+    return {
+        "ok": True,
+        "search_id": search_id,
+        "status": "Active",
+        "pipeline_mode": pipeline_mode,
+        "room_image_url": room_url,
+        "inspiration_image_url": insp_url,
+        "enrich_summary": enrich_summary,
+    }
+
+
+@app.post("/api/searches/{search_id}/close")
+def close_search(search_id: int) -> dict[str, Any]:
+    """Stops daily automatic tracking once the user marks 'מצאתי – עצור מעקב יומי'."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE search_requests SET status = 'Closed' WHERE id = ?",
+            (search_id,),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="בקשת החיפוש לא נמצאה")
+    log_audit(
+        run_id=f"CLOSE-{uuid.uuid4().hex[:6]}",
+        search_id=search_id,
+        process_name="SearchWatchManager",
+        trigger_source="ui_close_watch",
+        status="CLOSED",
+        details="User stopped daily automatic watch",
+    )
+    return {"ok": True, "search_id": search_id, "status": "Closed"}
+
+
+@app.post("/api/searches/{search_id}/run-daily")
+def trigger_daily_scan(search_id: int) -> dict[str, Any]:
+    """
+    Runs a daily-watch pass for an Active search (called by cron/Make 20:00 or tester button).
+    """
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM search_requests WHERE id = ?", (search_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="בקשת החיפוש לא נמצאה")
+        req = dict(row)
+
+    if req["status"] != "Active":
+        return {"ok": False, "message": "החיפוש סגור ואינו במעקב יומי פעיל."}
+
+    live_matches = run_local_live_scan(req["furniture_type"], req["city"])
+    result = run_process2_enrich(
+        RawMatchesWebhookPayload(
+            search_id=search_id,
+            trigger_source="daily_schedule",
+            matches=live_matches,
+        )
+    )
+    return {"ok": True, "daily_run": result}
+
+
+@app.post("/api/webhook/raw-matches")
+def webhook_raw_matches(
+    raw_body: dict[str, Any],
+    x_webhook_secret: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    """
+    Inbound Webhook called automatically by Daniel's Make Scenario (end of Process 1).
+    Resilient batch parsing: malformed individual items are routed to Quarantine
+    without failing valid items in the same batch!
+    """
+    settings = get_settings()
+    if x_webhook_secret and x_webhook_secret != settings["WEBHOOK_SHARED_SECRET"]:
+        raise HTTPException(status_code=401, detail="Invalid webhook secret")
+
+    try:
+        search_id = int(raw_body.get("search_id"))
+        if search_id < 1:
+            raise ValueError("search_id must be >= 1")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="שדה search_id חסר או לא תקין") from exc
+
+    trigger_source = str(raw_body.get("trigger_source") or "make_webhook").strip()
+    raw_list = raw_body.get("matches")
+    if not isinstance(raw_list, list):
+        raise HTTPException(status_code=400, detail="שדה matches חייב להיות רשימה")
+
+    valid_matches: list[RawMatchInput] = []
+    pre_quarantined = 0
+    for entry in raw_list:
+        try:
+            valid_matches.append(RawMatchInput.model_validate(entry))
+        except ValidationError as exc:
+            add_quarantine(
+                search_id=search_id,
+                process_name="Process2_WebhookGate",
+                title=str(entry.get("title", "")) if isinstance(entry, dict) else "",
+                listing_url=str(entry.get("listing_url", "")) if isinstance(entry, dict) else "",
+                rejection_reason=f"MALFORMED_WEBHOOK_ITEM:{exc.errors()[0]['msg']}",
+                raw_payload=entry,
+            )
+            pre_quarantined += 1
+
+    try:
+        res = run_process2_enrich(
+            RawMatchesWebhookPayload(
+                search_id=search_id,
+                trigger_source=trigger_source,
+                matches=valid_matches,
+            )
+        )
+        res["items_in"] += pre_quarantined
+        res["items_quarantined"] += pre_quarantined
+        return res
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def _query_catalog(
+    search_id: Optional[int] = None,
+    max_distance_km: Optional[float] = None,
+    max_cost_ils: Optional[int] = None,
+    site: Optional[str] = None,
+    sort_by: str = "fit_score",
+) -> list[dict[str, Any]]:
+    where = ["1=1"]
+    params: list[Any] = []
+
+    if search_id is not None:
+        where.append("c.search_id = ?")
+        params.append(search_id)
+    if max_distance_km is not None:
+        where.append("c.distance_km <= ?")
+        params.append(max_distance_km)
+    if max_cost_ils is not None:
+        where.append("c.total_cost_ils <= ?")
+        params.append(max_cost_ils)
+    if site and site != "הכול":
+        where.append("c.source_site = ?")
+        params.append(site)
+
+    order_map = {
+        "fit_score": "c.fit_score DESC, c.distance_km ASC",
+        "distance_km": "c.distance_km ASC, c.fit_score DESC",
+        "total_cost_ils": "c.total_cost_ils ASC, c.fit_score DESC",
+    }
+    order_sql = order_map.get(sort_by, order_map["fit_score"])
+
+    sql = f"""
+        SELECT c.*, s.furniture_type, s.city AS user_city, s.room_image_path, s.status AS search_status
+        FROM catalog_items c
+        JOIN search_requests s ON c.search_id = s.id
+        WHERE {' AND '.join(where)}
+        ORDER BY {order_sql}
+    """
+    with get_conn() as conn:
+        rows = conn.execute(sql, params).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["score_breakdown"] = calculate_fit_score_breakdown(
+            style_match_level=d.get("style_match_level", "בינונית"),
+            distance_km=float(d.get("distance_km", 0.0)),
+            item_condition=d.get("item_condition", "לא צוין"),
+            has_valid_image=bool(d.get("image_url")),
+        )
+        out.append(d)
+    return out
+
+
+@app.get("/api/catalog")
+def get_catalog(
+    search_id: Optional[int] = Query(default=None),
+    max_distance_km: Optional[float] = Query(default=None),
+    max_cost_ils: Optional[int] = Query(default=None),
+    site: Optional[str] = Query(default=None),
+    sort_by: str = Query(default="fit_score"),
+) -> list[dict[str, Any]]:
+    """Deterministic filter & sort query for the Web App gallery."""
+    return _query_catalog(
+        search_id=search_id,
+        max_distance_km=max_distance_km,
+        max_cost_ils=max_cost_ils,
+        site=site,
+        sort_by=sort_by,
+    )
+
+
+@app.post("/api/stage-item")
+def api_stage_item(req: StageItemRequest) -> JSONResponse:
+    """Process 3: On-demand Room Staging with deterministic Cache, 3x Retry, Fallback & Quota Alert."""
+    try:
+        result = run_process3_stage_item(req.item_id)
+        code = 200 if result.get("ok") else 422
+        return JSONResponse(content=result, status_code=code)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/logs")
+def get_logs(limit: int = Query(default=100, le=500)) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM pipeline_audit_log ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/quarantine")
+def get_quarantine(limit: int = Query(default=100, le=500)) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM quarantine ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/export/catalog.csv")
+def export_catalog_csv(search_id: Optional[int] = Query(default=None)) -> StreamingResponse:
+    """Downloads verified Catalog_Items as UTF-8-SIG Hebrew Excel-ready CSV."""
+    items = _query_catalog(search_id=search_id)
+    buf = io.StringIO()
+    buf.write("\ufeff")  # UTF-8 BOM for clean Hebrew in Excel
+    fieldnames = [
+        "id",
+        "search_id",
+        "title",
+        "source_site",
+        "city",
+        "distance_km",
+        "price_ils",
+        "estimated_delivery_ils",
+        "total_cost_ils",
+        "item_condition",
+        "size_class",
+        "fit_score",
+        "listing_url",
+        "image_url",
+        "staged_image_path",
+        "created_at",
+    ]
+    writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
+    writer.writeheader()
+    for row in items:
+        writer.writerow(row)
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="catalog_items_export.csv"'},
+    )
