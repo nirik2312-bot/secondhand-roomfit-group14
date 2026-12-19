@@ -233,8 +233,8 @@ function setupImagePreview(inputId, wrapId, zoneId) {
       input.value = "";
       return;
     }
-    if (file.size > 10 * 1024 * 1024) {
-      showToast("גודל התמונה חורג מ-10MB. אנא בחר תמונה קטנה יותר.", "error");
+    if (file.size > 15 * 1024 * 1024) {
+      showToast("גודל התמונה חורג מ-15MB. אנא בחר תמונה קטנה יותר.", "error");
       input.value = "";
       return;
     }
@@ -363,10 +363,23 @@ async function loadCatalog() {
 
   const grid = $("catalogGrid");
   if (!items.length) {
-    grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">
-      אין פריטים התואמים לסינון הנוכחי. נסו להרחיב את המרחק או התקציב.
-      <div style="margin-top:16px;"><button class="btn btn-secondary btn-sm" onclick="resetCatalogFilters()">איפוס סינון</button></div>
-    </div>`;
+    const selectedSearch = sid ? state.searches.find((s) => String(s.id) === String(sid)) : null;
+    const isZeroInSearch = selectedSearch && Number(selectedSearch.items_count) === 0;
+    grid.innerHTML = isZeroInSearch
+      ? `<div class="empty-state" style="grid-column:1/-1;">
+           <strong>לא נמצאו כרגע מודעות מתאימות ל-${escapeHtml(selectedSearch.furniture_type)}.</strong>
+           <p class="section-sub-sm" style="margin-top:8px;">
+             מודעות לא רלוונטיות מקטגוריות אחרות נחסמו אוטומטית בשער האימות. הבקשה נשארת במעקב יומי אוטומטי ב-20:00 ותתעדכן מיד כשתעלה מודעה מתאימה.
+           </p>
+           <div style="margin-top:16px;display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
+             <button class="btn btn-soft btn-sm" onclick="resetCatalogFilters()">הצג את כל הבקשות</button>
+             <button class="btn btn-ghost btn-sm" onclick="switchTab('audit')">בדוק מה נחסם ב-Quarantine</button>
+           </div>
+         </div>`
+      : `<div class="empty-state" style="grid-column:1/-1;">
+           <strong>הסינון הנוכחי (מרחק מקסימלי: ${escapeHtml(maxDist)} ק"מ / הובלה עד ${Number(maxCost).toLocaleString("he-IL")} ש"ח) מסתיר תוצאות קיימות.</strong>
+           <div style="margin-top:16px;"><button class="btn btn-terracotta btn-sm" onclick="resetCatalogFilters()">איפוס סינון והצגת כל התוצאות</button></div>
+         </div>`;
     return;
   }
 
@@ -492,14 +505,14 @@ window.openItemModal = function (itemId) {
     $("modalSideImages").classList.remove("hidden");
   }
 
-  const sb = item.score_breakdown || { style_pts: 0, distance_pts: 0, condition_pts: 0, image_pts: 0, total: item.fit_score };
+  const sb = item.score_breakdown || { color_pts: 0, shape_pts: 0, material_pts: 0, image_pts: 0, total: item.fit_score };
   $("modalTotalScore").textContent = `${item.fit_score} / 100`;
 
   const metrics = [
-    { name: "התאמת סגנון (תהליך 1)", pts: sb.style_pts, max: 45 },
-    { name: "קרבה גאוגרפית (Haversine)", pts: sb.distance_pts, max: 35 },
-    { name: "מצב הפריט (חילוץ AI)", pts: sb.condition_pts, max: 15 },
-    { name: "תמונה אמיתית מאומתת", pts: sb.image_pts, max: 5 },
+    { name: "התאמת צבע וגוון לתמונת ההשראה", pts: sb.color_pts ?? 0, max: 35 },
+    { name: "התאמת צורה ופרופורציות", pts: sb.shape_pts ?? 0, max: 35 },
+    { name: "התאמת חומר וסגנון עיצובי", pts: sb.material_pts ?? 0, max: 25 },
+    { name: "תמונה אמיתית מאומתת", pts: sb.image_pts ?? 0, max: 5 },
   ];
 
   $("modalDssBars").innerHTML = metrics
