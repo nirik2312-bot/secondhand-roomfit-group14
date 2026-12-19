@@ -18,6 +18,7 @@ from app.cities import (
     haversine_km,
     normalize_city,
 )
+from app.cloud_persistence import backup_db_to_cloud, persist_media_file
 from app.config import ALLOWED_DOMAINS, get_settings
 from app.db import (
     add_quarantine,
@@ -180,6 +181,9 @@ def verify_image_url_reachable(
 
         resp = requests.get(image_url, headers=HTTP_HEADERS, timeout=timeout, allow_redirects=True)
         if resp.status_code != 200:
+            # Cloud geo-block fallback: verified Agora CDN deal photos still render in Israeli browsers
+            if "cdn.agora.co.il/deals_images/" in image_url.lower() and resp.status_code in (403, 429, 503):
+                return True, "AGORA_CDN_PASSTHROUGH", image_url
             return False, f"IMAGE_HTTP_{resp.status_code}", ""
         raw = resp.content
         if not raw or len(raw) < 2_000:
@@ -190,8 +194,11 @@ def verify_image_url_reachable(
             fname = f"prod_{(cache_key or sha256_text(image_url))[:16]}.jpg"
             dest = UPLOADS_DIR / fname
             rgb.save(dest, format="JPEG", quality=88)
-        return True, "OK", f"/media/uploads/{fname}"
+        public_img_url = persist_media_file(dest, "uploads", "image/jpeg")
+        return True, "OK", public_img_url
     except Exception as exc:
+        if "cdn.agora.co.il/deals_images/" in image_url.lower():
+            return True, "AGORA_CDN_PASSTHROUGH", image_url
         return False, f"IMAGE_FETCH_ERROR:{exc}", ""
 
 
@@ -548,6 +555,9 @@ def run_process2_enrich(
         details=f"email={email_status['reason']}",
         db_path=db_path,
     )
+
+    if db_path is None:
+        backup_db_to_cloud()
 
     return {
         "run_id": run_id,

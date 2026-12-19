@@ -25,7 +25,6 @@ AGORA_SEARCH_TERMS = {
     "מזנון": "מזנון",
 }
 
-# Hebrew keyword groups for relevance filtering on Lemesira (when Make isn't connected)
 FURNITURE_KEYWORDS = {
     "ספה": ("ספה", "ספות", "ספת", "סלון", "רביצה", "כורס"),
     "כורסה": ("כורס", "ספה", "הדום"),
@@ -42,10 +41,10 @@ FURNITURE_KEYWORDS = {
 }
 
 
-def scan_agora_live(furniture_type: str, city: str, limit: int = 5) -> list[RawMatchInput]:
+def scan_agora_live_with_status(furniture_type: str, city: str, limit: int = 5) -> tuple[list[RawMatchInput], str]:
     """
-    Live HTTP scanner for agora.co.il (/cache/YYYY-MM/<id>_o.asp) used in local test mode
-    when MAKE_WEBHOOK_URL is not yet configured.
+    Live HTTP scanner for agora.co.il (/cache/YYYY-MM/<id>_o.asp).
+    Returns (matches, status_note) so cloud IP geo-blocks are logged explicitly in Audit Log.
     """
     results: list[RawMatchInput] = []
     q = AGORA_SEARCH_TERMS.get(furniture_type, furniture_type.split()[0])
@@ -54,7 +53,7 @@ def scan_agora_live(furniture_type: str, city: str, limit: int = 5) -> list[RawM
     try:
         resp = requests.get(search_url, headers=HTTP_HEADERS, timeout=14)
         if resp.status_code != 200:
-            return results
+            return results, f"agora=BLOCKED_HTTP_{resp.status_code}"
         resp.encoding = resp.apparent_encoding or "utf-8"
         soup = BeautifulSoup(resp.text, "html.parser")
         seen_urls: set[str] = set()
@@ -69,7 +68,6 @@ def scan_agora_live(furniture_type: str, city: str, limit: int = 5) -> list[RawM
             title = " ".join(a.get_text(" ", strip=True).split())
             if len(title) < 2:
                 continue
-            # Filter obvious unrelated items like stroller adapters matching substring
             if not any(kw in title for kw in keywords):
                 continue
             seen_urls.add(full_url)
@@ -88,25 +86,33 @@ def scan_agora_live(furniture_type: str, city: str, limit: int = 5) -> list[RawM
             )
             if len(results) >= limit:
                 break
-    except Exception:
-        return results
-    return results
+        status = f"agora=OK({len(results)})" if results else "agora=0_MATCHES_OR_CLOUD_FILTERED"
+        return results, status
+    except Exception as exc:
+        return results, f"agora=ERR({type(exc).__name__})"
 
 
-def scan_lamesira_live(furniture_type: str, city: str, limit: int = 5) -> list[RawMatchInput]:
+def scan_agora_live(furniture_type: str, city: str, limit: int = 5) -> list[RawMatchInput]:
+    items, _ = scan_agora_live_with_status(furniture_type, city, limit=limit)
+    return items
+
+
+def scan_lamesira_live_with_status(furniture_type: str, city: str, limit: int = 5) -> tuple[list[RawMatchInput], str]:
     """
-    Live HTTP scanner for lemesira.co.il (/listings/<slug>-<id>) with deterministic
-    Hebrew keyword relevance filtering across pages 1-2.
+    Live HTTP scanner for lemesira.co.il (/listings/<slug>-<id>) across pages 1-3
+    with deterministic Hebrew keyword relevance filtering.
     """
     results: list[RawMatchInput] = []
     keywords = FURNITURE_KEYWORDS.get(furniture_type, (furniture_type.split()[0],))
     seen_urls: set[str] = set()
+    last_err = ""
 
-    for page in (1, 2):
+    for page in (1, 2, 3):
         search_url = f"https://lemesira.co.il/listings?page={page}"
         try:
             resp = requests.get(search_url, headers=HTTP_HEADERS, timeout=14)
             if resp.status_code != 200:
+                last_err = f"HTTP_{resp.status_code}"
                 continue
             resp.encoding = resp.apparent_encoding or "utf-8"
             soup = BeautifulSoup(resp.text, "html.parser")
@@ -138,12 +144,26 @@ def scan_lamesira_live(furniture_type: str, city: str, limit: int = 5) -> list[R
                     )
                 )
                 if len(results) >= limit:
-                    return results
-        except Exception:
+                    return results, f"lemesira=OK({len(results)})"
+        except Exception as exc:
+            last_err = type(exc).__name__
             continue
-    return results
+
+    status = f"lemesira=OK({len(results)})" if results else f"lemesira=0_MATCHES({last_err or 'empty'})"
+    return results, status
+
+
+def scan_lamesira_live(furniture_type: str, city: str, limit: int = 5) -> list[RawMatchInput]:
+    items, _ = scan_lamesira_live_with_status(furniture_type, city, limit=limit)
+    return items
+
+
+def run_local_live_scan_with_diagnostics(furniture_type: str, city: str) -> tuple[list[RawMatchInput], str]:
+    a_items, a_stat = scan_agora_live_with_status(furniture_type, city, limit=5)
+    l_items, l_stat = scan_lamesira_live_with_status(furniture_type, city, limit=5)
+    return a_items + l_items, f"{a_stat} | {l_stat}"
 
 
 def run_local_live_scan(furniture_type: str, city: str) -> list[RawMatchInput]:
-    """Combines Agora + Lemesira live HTTP scans for local testing before Make is connected."""
-    return scan_agora_live(furniture_type, city, limit=5) + scan_lamesira_live(furniture_type, city, limit=5)
+    items, _ = run_local_live_scan_with_diagnostics(furniture_type, city)
+    return items

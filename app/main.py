@@ -15,8 +15,9 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from pydantic import BaseModel, ValidationError
 
-from app.agora_lamesira_scanner import run_local_live_scan
+from app.agora_lamesira_scanner import run_local_live_scan, run_local_live_scan_with_diagnostics
 from app.cities import UI_CITIES, calculate_fit_score_breakdown, normalize_city
+from app.cloud_persistence import backup_db_to_cloud, persist_media_file
 from app.config import (
     BASE_DIR,
     FURNITURE_TYPES,
@@ -112,7 +113,8 @@ def _save_upload(upload: UploadFile, prefix: str) -> tuple[str, str]:
     fname = f"{prefix}_{file_hash}.jpg"
     dest = UPLOADS_DIR / fname
     dest.write_bytes(normalized_bytes)
-    return f"/media/uploads/{fname}", file_hash
+    public_url = persist_media_file(dest, "uploads", "image/jpeg")
+    return public_url, file_hash
 
 
 @app.get("/api/health")
@@ -136,12 +138,13 @@ def get_meta() -> dict[str, Any]:
         "make_connected": bool(settings["MAKE_WEBHOOK_URL"]),
         "gemini_configured": bool(settings["GEMINI_API_KEY"]),
         "system_health": {
-            "database": "Supabase PostgreSQL" if settings["SUPABASE_URL"] else "SQLite (מקומי – מוכן ל-Supabase)",
+            "database": "Supabase Storage + SQLite" if settings["SUPABASE_URL"] else "SQLite (מקומי – מוכן ל-Supabase)",
             "make_webhook": bool(settings["MAKE_WEBHOOK_URL"]),
             "gemini_text_model": settings["GEMINI_TEXT_MODEL"],
-            "gemini_image_model": settings["GEMINI_IMAGE_MODEL"],
             "gemini_key_set": bool(settings["GEMINI_API_KEY"]),
-            "pollinations_key_set": bool(settings["POLLINATIONS_API_KEY"]),
+            "cloudflare_configured": bool(settings["CLOUDFLARE_ACCOUNT_ID"] and settings["CLOUDFLARE_API_TOKEN"]),
+            "cloudflare_image_model": settings["CLOUDFLARE_IMAGE_MODEL"].split("/")[-1],
+            "cloudflare_fallback_model": settings["CLOUDFLARE_FALLBACK_MODEL"].split("/")[-1],
             "smtp_configured": bool(settings["SMTP_USER"] and settings["SMTP_PASSWORD"]),
         },
         "quota": get_quota_status(),
@@ -286,20 +289,20 @@ def create_search(
                 details=str(exc),
             )
     else:
-        # Local test mode when Make Webhook isn't connected yet: live Agora + Lamesira scan -> Process 2
+        # Local test mode when Make Webhook isn't connected yet: live Agora + Lemesira scan -> Process 2
         pipeline_mode = "local_live_scan"
-        live_matches = run_local_live_scan(furniture_type, norm_city)
+        live_matches, diag_note = run_local_live_scan_with_diagnostics(furniture_type, norm_city)
         log_audit(
             run_id=run_id,
             search_id=search_id,
             process_name="Process1_LocalScan",
             trigger_source="web_app_submit",
             status="SUCCESS",
-            provider_used="agora_lamesira_http",
+            provider_used="agora_lemesira_http",
             items_in=len(live_matches),
             items_approved=len(live_matches),
             duration_ms=int((time.perf_counter() - t0) * 1000),
-            details="Local live scan (Make webhook not set in .env)",
+            details=diag_note,
         )
         if live_matches:
             enrich_summary = run_process2_enrich(
@@ -309,6 +312,7 @@ def create_search(
                     matches=live_matches,
                 )
             )
+    backup_db_to_cloud()
 
     return {
         "ok": True,
@@ -339,6 +343,7 @@ def close_search(search_id: int) -> dict[str, Any]:
         status="CLOSED",
         details="User stopped daily automatic watch",
     )
+    backup_db_to_cloud()
     return {"ok": True, "search_id": search_id, "status": "Closed"}
 
 

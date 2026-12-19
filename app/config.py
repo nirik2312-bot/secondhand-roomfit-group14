@@ -22,10 +22,17 @@ def get_settings() -> dict:
         "GEMINI_API_KEY": os.getenv("GEMINI_API_KEY", "").strip(),
         "GEMINI_TEXT_MODEL": os.getenv("GEMINI_TEXT_MODEL", "gemini-3.1-flash-lite").strip(),
         "GEMINI_IMAGE_MODEL": os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image").strip(),
+        "ENABLE_GEMINI_IMAGE": os.getenv("ENABLE_GEMINI_IMAGE", "false").strip().lower() in ("1", "true", "yes"),
+        "CLOUDFLARE_ACCOUNT_ID": os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip(),
+        "CLOUDFLARE_API_TOKEN": os.getenv("CLOUDFLARE_API_TOKEN", "").strip(),
+        "CLOUDFLARE_IMAGE_MODEL": os.getenv(
+            "CLOUDFLARE_IMAGE_MODEL", "@cf/black-forest-labs/flux-2-klein-4b"
+        ).strip(),
+        "CLOUDFLARE_FALLBACK_MODEL": os.getenv(
+            "CLOUDFLARE_FALLBACK_MODEL", "@cf/black-forest-labs/flux-2-klein-9b"
+        ).strip(),
         "MONTHLY_IMAGE_LIMIT": int(os.getenv("MONTHLY_IMAGE_LIMIT", "290")),
         "IMAGE_ALERT_THRESHOLD_REMAINING": int(os.getenv("IMAGE_ALERT_THRESHOLD_REMAINING", "100")),
-        "POLLINATIONS_API_KEY": os.getenv("POLLINATIONS_API_KEY", "").strip(),
-        "POLLINATIONS_MODEL": os.getenv("POLLINATIONS_MODEL", "seedream").strip(),
         "MAKE_WEBHOOK_URL": os.getenv("MAKE_WEBHOOK_URL", "").strip(),
         "WEBHOOK_SHARED_SECRET": os.getenv("WEBHOOK_SHARED_SECRET", "group14-partb-secret").strip(),
         "SMTP_HOST": os.getenv("SMTP_HOST", "smtp.gmail.com").strip(),

@@ -4,19 +4,28 @@ import hashlib
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Generator, Optional
 
+try:
+    from zoneinfo import ZoneInfo
+
+    _ISRAEL_TZ = ZoneInfo("Asia/Jerusalem")
+except Exception:
+    _ISRAEL_TZ = timezone(timedelta(hours=2))
+
+from app.cloud_persistence import backup_db_to_cloud, restore_db_from_cloud
 from app.config import DB_PATH
 
 
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    """Returns exact Israel local time (Asia/Jerusalem) in ISO-8601 format."""
+    return datetime.now(_ISRAEL_TZ).isoformat(timespec="seconds")
 
 
 def current_year_month() -> str:
-    return datetime.now().strftime("%Y-%m")
+    return datetime.now(_ISRAEL_TZ).strftime("%Y-%m")
 
 
 def sha256_text(value: str) -> str:
@@ -44,6 +53,8 @@ def get_conn(db_path: Path | None = None) -> Generator[sqlite3.Connection, None,
 
 
 def init_db(db_path: Path | None = None) -> None:
+    if db_path is None:
+        restore_db_from_cloud(DB_PATH)
     with get_conn(db_path) as conn:
         conn.executescript(
             """
@@ -235,7 +246,7 @@ def get_monthly_image_usage(
     year_month: Optional[str] = None,
     db_path: Path | None = None,
 ) -> dict[str, int]:
-    """Deterministically counts non-cached Gemini Image calls & cache hits for YYYY-MM."""
+    """Deterministically counts non-cached room-staging calls & cache hits for YYYY-MM."""
     ym = year_month or current_year_month()
     like_prefix = f"{ym}%"
     with get_conn(db_path) as conn:
@@ -245,7 +256,6 @@ def get_monthly_image_usage(
             WHERE process_name = 'Process3_RoomStaging'
               AND status = 'SUCCESS'
               AND cache_hit = 0
-              AND provider_used = 'gemini_image'
               AND created_at LIKE ?
             """,
             (like_prefix,),
@@ -256,7 +266,7 @@ def get_monthly_image_usage(
             WHERE process_name = 'Process3_RoomStaging'
               AND status = 'SUCCESS'
               AND cache_hit = 0
-              AND provider_used = 'pollinations_fallback'
+              AND provider_used LIKE '%fallback%'
               AND created_at LIKE ?
             """,
             (like_prefix,),
@@ -276,9 +286,11 @@ def get_monthly_image_usage(
             (ym,),
         ).fetchone()
 
+    total_used = int(used_row["cnt"]) if used_row else 0
     return {
         "year_month": ym,
-        "gemini_used": int(used_row["cnt"]) if used_row else 0,
+        "images_used": total_used,
+        "gemini_used": total_used,
         "fallback_used": int(fallback_row["cnt"]) if fallback_row else 0,
         "cache_hits_saved": int(cache_row["cnt"]) if cache_row else 0,
         "already_alerted": bool(alert_row),

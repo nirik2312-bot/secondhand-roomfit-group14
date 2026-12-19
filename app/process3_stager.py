@@ -10,6 +10,7 @@ from typing import Any, Optional
 import requests
 from PIL import Image, ImageStat
 
+from app.cloud_persistence import backup_db_to_cloud, persist_media_file
 from app.config import PROMPTS_DIR, STAGED_DIR, UPLOADS_DIR, get_settings
 from app.db import (
     add_quarantine,
@@ -80,6 +81,54 @@ def _to_jpeg_bytes(raw_bytes: bytes, max_dim: int = 1024) -> bytes:
         return out.getvalue()
 
 
+def _call_cloudflare_flux_once(
+    *,
+    account_id: str,
+    api_token: str,
+    model: str,
+    prompt: str,
+    room_jpeg: bytes,
+    item_jpeg: bytes,
+) -> tuple[Optional[bytes], Optional[int], str]:
+    """
+    Single HTTP attempt against Cloudflare Workers AI FLUX.2 multi-reference image API
+    (10,000 free Neurons/day, no credit card, no quests, supports input_image_0 + input_image_1).
+    """
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
+    headers = {"Authorization": f"Bearer {api_token}"}
+    # FLUX.2 prices input images per 512x512 tile -> keeping references <= 512px minimizes neuron cost
+    room_ref = _to_jpeg_bytes(room_jpeg, max_dim=512)
+    item_ref = _to_jpeg_bytes(item_jpeg, max_dim=512)
+    files = [
+        ("input_image_0", ("room.jpg", room_ref, "image/jpeg")),
+        ("input_image_1", ("furniture.jpg", item_ref, "image/jpeg")),
+    ]
+    data: dict[str, str] = {
+        "prompt": prompt,
+        "width": "1024",
+        "height": "768",
+    }
+    if "klein" not in model.lower():
+        data["steps"] = "20"
+
+    try:
+        resp = requests.post(url, headers=headers, files=files, data=data, timeout=75)
+        if resp.status_code != 200:
+            return None, resp.status_code, f"CF_HTTP_{resp.status_code}:{resp.text[:180]}"
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if "image/" in ctype:
+            return resp.content, 200, "OK"
+        payload = resp.json()
+        result_obj = payload.get("result")
+        if isinstance(result_obj, dict) and result_obj.get("image"):
+            return base64.b64decode(result_obj["image"]), 200, "OK"
+        return None, 200, f"CF_UNEXPECTED_PAYLOAD:{str(payload)[:150]}"
+    except requests.Timeout:
+        return None, 504, "CF_TIMEOUT"
+    except Exception as exc:
+        return None, 503, f"CF_NETWORK_ERROR:{exc}"
+
+
 def _call_gemini_image_once(
     *,
     api_key: str,
@@ -88,7 +137,7 @@ def _call_gemini_image_once(
     room_jpeg: bytes,
     item_jpeg: bytes,
 ) -> tuple[Optional[bytes], Optional[int], str]:
-    """Single HTTP attempt against Google Gemini Flash Image (Nano Banana) REST API."""
+    """Optional Gemini Flash Image REST API attempt (used only when ENABLE_GEMINI_IMAGE=true)."""
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
     payload = {
         "contents": [
@@ -127,43 +176,6 @@ def _call_gemini_image_once(
         return None, 504, "TIMEOUT"
     except Exception as exc:
         return None, 503, f"NETWORK_ERROR:{exc}"
-
-
-def _call_pollinations_fallback(
-    *,
-    prompt: str,
-    room_jpeg: bytes,
-    item_jpeg: bytes,
-    api_key: str,
-    model: str,
-) -> tuple[Optional[bytes], str]:
-    """Free multi-reference fallback via Pollinations.ai OpenAI-compatible /v1/images/edits."""
-    url = "https://gen.pollinations.ai/v1/images/edits"
-    headers = {}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    files = [
-        ("image", ("room.jpg", room_jpeg, "image/jpeg")),
-        ("image", ("furniture.jpg", item_jpeg, "image/jpeg")),
-    ]
-    data = {"prompt": prompt, "model": model, "response_format": "b64_json"}
-    try:
-        resp = requests.post(url, headers=headers, files=files, data=data, timeout=75)
-        if resp.status_code != 200:
-            return None, f"POLLINATIONS_HTTP_{resp.status_code}:{resp.text[:150]}"
-        ctype = (resp.headers.get("Content-Type") or "").lower()
-        if "image/" in ctype:
-            return resp.content, "OK"
-        payload = resp.json()
-        if payload.get("data") and payload["data"][0].get("b64_json"):
-            return base64.b64decode(payload["data"][0]["b64_json"]), "OK"
-        if payload.get("data") and payload["data"][0].get("url"):
-            img_r = requests.get(payload["data"][0]["url"], timeout=30)
-            if img_r.status_code == 200:
-                return img_r.content, "OK"
-        return None, "POLLINATIONS_UNEXPECTED_PAYLOAD"
-    except Exception as exc:
-        return None, f"POLLINATIONS_ERROR:{exc}"
 
 
 def get_quota_status(db_path: Path | None = None) -> dict[str, Any]:
@@ -217,7 +229,7 @@ def _check_and_fire_quota_alert(db_path: Path | None = None) -> dict[str, Any]:
                 process_name="QuotaGuard",
                 trigger_source="threshold_100_remaining",
                 status="QUOTA_WARNING",
-                provider_used="gemini_image",
+                provider_used="cloudflare_flux2",
                 details=(
                     f"used={status['gemini_used']}/{status['monthly_limit']}, "
                     f"remaining={status['remaining']}, email={mail_res['reason']}"
@@ -237,8 +249,10 @@ def run_process3_stage_item(
     """
     Executes Process 3 (Room Staging) on-demand:
     1. Deterministic Cache Check: staged_<item_id>_<room_hash>.png -> instant return (0 cost, 0 quota)
-    2. Primary Provider: Gemini Flash Image with 3 attempts + Exponential Backoff (2s -> 5s)
-    3. Fallback Provider: Pollinations.ai ONLY if all 3 Gemini attempts fail or no key/quota
+    2. Primary Provider: Cloudflare Workers AI FLUX.2 [klein-4b] (100% free daily tier, no card/quests)
+       with 3 attempts + Exponential Backoff (2s -> 5s) on transient errors
+    3. Fallback Provider: Cloudflare FLUX.2 [klein-9b] (or optional Gemini Image if enabled)
+       ONLY after all 3 primary attempts fail
     4. Deterministic Pillow Gate: rejects corrupt/tiny/blank images to Quarantine (no caching)
     5. Quota Guard: alerts once per month when remaining <= 100
     """
@@ -337,45 +351,65 @@ def run_process3_stage_item(
     retries_used = 0
     errors: list[str] = []
 
-    # STEP 2: PRIMARY PROVIDER (Gemini Flash Image) with 3 attempts + Exponential Backoff (2s -> 5s)
-    if settings["GEMINI_API_KEY"] and quota_before["remaining"] > 0:
+    # STEP 2: PRIMARY PROVIDER (Cloudflare Workers AI FLUX.2 Klein 4B - 100% Free, No Card, No Quests)
+    # 3 attempts with Exponential Backoff (2s -> 5s) on transient errors
+    cf_ready = bool(settings["CLOUDFLARE_ACCOUNT_ID"] and settings["CLOUDFLARE_API_TOKEN"])
+    if cf_ready and quota_before["remaining"] > 0:
         for attempt in range(3):
-            img_bytes, status_code, err = _call_gemini_image_once(
-                api_key=settings["GEMINI_API_KEY"],
-                model=settings["GEMINI_IMAGE_MODEL"],
+            img_bytes, status_code, err = _call_cloudflare_flux_once(
+                account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
+                api_token=settings["CLOUDFLARE_API_TOKEN"],
+                model=settings["CLOUDFLARE_IMAGE_MODEL"],
                 prompt=prompt,
                 room_jpeg=room_jpeg,
                 item_jpeg=item_jpeg,
             )
             if img_bytes is not None:
                 generated_bytes = img_bytes
-                provider_used = "gemini_image"
+                provider_used = "cloudflare_flux2"
                 break
-            errors.append(f"gemini_try{attempt + 1}:{err}")
+            errors.append(f"cf_primary_try{attempt + 1}:{err}")
             if status_code in TRANSIENT_HTTP_CODES and attempt < 2:
                 retries_used += 1
                 sleep_fn(BACKOFF_SECONDS[attempt])
             else:
-                # Non-transient error (e.g. 401/403/billing) -> break to fallback immediately
                 break
+    elif not cf_ready:
+        errors.append("NO_CLOUDFLARE_CREDENTIALS")
     else:
-        reason = "NO_GEMINI_API_KEY" if not settings["GEMINI_API_KEY"] else "GEMINI_MONTHLY_QUOTA_REACHED"
-        errors.append(reason)
+        errors.append("MONTHLY_QUOTA_REACHED")
 
-    # STEP 3: FALLBACK PROVIDER (Pollinations.ai) ONLY after primary fails or is unavailable
-    if generated_bytes is None:
-        fb_bytes, fb_err = _call_pollinations_fallback(
+    # STEP 3: FALLBACK PROVIDER (Cloudflare FLUX.2 Klein 9B, or optional Gemini Image if explicitly enabled)
+    if generated_bytes is None and cf_ready and quota_before["remaining"] > 0:
+        fb_model = settings["CLOUDFLARE_FALLBACK_MODEL"]
+        if fb_model and fb_model != settings["CLOUDFLARE_IMAGE_MODEL"]:
+            fb_bytes, _, fb_err = _call_cloudflare_flux_once(
+                account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
+                api_token=settings["CLOUDFLARE_API_TOKEN"],
+                model=fb_model,
+                prompt=prompt,
+                room_jpeg=room_jpeg,
+                item_jpeg=item_jpeg,
+            )
+            if fb_bytes is not None:
+                generated_bytes = fb_bytes
+                provider_used = "cloudflare_flux2_fallback"
+            else:
+                errors.append(f"cf_fallback:{fb_err}")
+
+    if generated_bytes is None and settings["ENABLE_GEMINI_IMAGE"] and settings["GEMINI_API_KEY"]:
+        gem_bytes, _, gem_err = _call_gemini_image_once(
+            api_key=settings["GEMINI_API_KEY"],
+            model=settings["GEMINI_IMAGE_MODEL"],
             prompt=prompt,
             room_jpeg=room_jpeg,
             item_jpeg=item_jpeg,
-            api_key=settings["POLLINATIONS_API_KEY"],
-            model=settings["POLLINATIONS_MODEL"],
         )
-        if fb_bytes is not None:
-            generated_bytes = fb_bytes
-            provider_used = "pollinations_fallback"
+        if gem_bytes is not None:
+            generated_bytes = gem_bytes
+            provider_used = "gemini_image_fallback"
         else:
-            errors.append(f"fallback:{fb_err}")
+            errors.append(f"gemini_fallback:{gem_err}")
 
     if generated_bytes is None:
         add_quarantine(
@@ -402,11 +436,13 @@ def run_process3_stage_item(
         )
         user_error = "הפקת ההדמיה נכשלה לאחר ניסיונות חוזרים וגיבוי. פרטי השגיאה נרשמו בלוג ובחריגים."
         joined_errs = " | ".join(errors)
-        if "check your plan and billing details" in joined_errs and "POLLINATIONS_HTTP_401" in joined_errs:
+        if "NO_CLOUDFLARE_CREDENTIALS" in joined_errs:
             user_error = (
-                "למפתח ה-Gemini הנוכחי אין מכסת תמונות (נדרש חיבור קרדיט ה-$10 של Gemini Pro), "
-                "ולגיבוי Pollinations לא הוגדר POLLINATIONS_API_KEY בקובץ .env."
+                "טרם הוגדרו פרטי Cloudflare Workers AI החינמיים (CLOUDFLARE_ACCOUNT_ID ו-CLOUDFLARE_API_TOKEN) "
+                "במשתני הסביבה."
             )
+        elif "MONTHLY_QUOTA_REACHED" in joined_errs:
+            user_error = "מכסת ההדמיות החודשית שהוגדרה הגיעה לסיומה (ניתן לעדכן ב-MONTHLY_IMAGE_LIMIT)."
         return {
             "ok": False,
             "error": user_error,
@@ -452,10 +488,12 @@ def run_process3_stage_item(
         img.convert("RGB").save(tmp_path, format="PNG", optimize=True)
     tmp_path.replace(cache_path)
 
+    final_public_url = persist_media_file(cache_path, "staged", "image/png")
+
     with get_conn(db_path) as conn:
         conn.execute(
             "UPDATE catalog_items SET staged_image_path = ?, staged_provider = ? WHERE id = ?",
-            (public_url, provider_used, item_id),
+            (final_public_url, provider_used, item_id),
         )
 
     duration_ms = int((time.perf_counter() - t0) * 1000)
@@ -477,12 +515,14 @@ def run_process3_stage_item(
 
     # STEP 5: QUOTA GUARD CHECK (alerts when remaining <= 100)
     quota_after = _check_and_fire_quota_alert(db_path=db_path)
+    if db_path is None:
+        backup_db_to_cloud()
 
     return {
         "ok": True,
         "run_id": run_id,
         "item_id": item_id,
-        "staged_image_url": public_url,
+        "staged_image_url": final_public_url,
         "cache_hit": False,
         "provider_used": provider_used,
         "retries_used": retries_used,
