@@ -2,15 +2,18 @@ from __future__ import annotations
 
 import csv
 import io
+import ipaddress
 import re
+import socket
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Union
+from urllib.parse import parse_qs, urlparse
 
 import requests
 from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps
 from pydantic import BaseModel, ValidationError
@@ -79,6 +82,8 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
 
 def _public_media_url(path_or_url: str, base_url: str) -> str:
     s = (path_or_url or "").strip()
+    if not s:
+        return ""
     if s.startswith(("http://", "https://")):
         return s
     return f"{base_url.rstrip('/')}{s}"
@@ -86,6 +91,102 @@ def _public_media_url(path_or_url: str, base_url: str) -> str:
 
 class StageItemRequest(BaseModel):
     item_id: int
+
+
+class FetchImageUrlRequest(BaseModel):
+    url: str
+
+
+def _assert_safe_public_url(raw_url: str) -> str:
+    """SSRF guard: allows only http/https URLs resolving strictly to public internet IPs."""
+    url = (raw_url or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="כתובת התמונה אינה תקינה.")
+    host = parsed.hostname.lower()
+    if host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.endswith(".local"):
+        raise HTTPException(status_code=400, detail="לא ניתן לטעון תמונה מכתובת פנימית.")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="לא ניתן להגיע לכתובת התמונה.") from exc
+    if not infos:
+        raise HTTPException(status_code=400, detail="לא ניתן להגיע לכתובת התמונה.")
+    for _, _, _, _, sockaddr in infos:
+        ip = ipaddress.ip_address(sockaddr[0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            raise HTTPException(status_code=400, detail="לא ניתן לטעון תמונה מכתובת פנימית.")
+    return url
+
+
+def _unwrap_image_redirect_url(raw_url: str) -> str:
+    """Unwraps Google Images /imgres?imgurl=... redirect links directly to the actual image URL."""
+    url = (raw_url or "").strip()
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if "google." in host and parsed.path.rstrip("/") == "/imgres":
+            qs = parse_qs(parsed.query)
+            if qs.get("imgurl"):
+                return qs["imgurl"][0].strip()
+    except Exception:
+        pass
+    return url
+
+
+@app.post("/api/fetch-image-url")
+def fetch_image_from_url(req: FetchImageUrlRequest) -> Response:
+    """
+    SSRF-safe image fetcher enabling drag-from-browser & paste-image-URL directly into dropzones.
+    Validates public IP, size <= 15MB, real Pillow image + EXIF transpose, and returns clean JPEG.
+    """
+    url = _assert_safe_public_url(_unwrap_image_redirect_url(req.url))
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        ),
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    try:
+        resp = requests.get(url, headers=headers, timeout=12, stream=True, allow_redirects=True)
+        # Re-verify final redirected URL against SSRF guard
+        _assert_safe_public_url(resp.url)
+        if resp.status_code != 200:
+            raise HTTPException(
+                status_code=400,
+                detail="האתר חסם הורדה ישירה – לחצו ימני על התמונה -> העתק תמונה -> והדביקו כאן (Ctrl+V).",
+            )
+        buf = bytearray()
+        for chunk in resp.iter_content(chunk_size=65536):
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=400, detail="גודל התמונה חורג מהמותר (מקסימום 15MB).")
+        raw = bytes(buf)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="לא הצלחנו לטעון את התמונה מהקישור – נסו 'העתק תמונה' והדבקה (Ctrl+V).",
+        ) from exc
+
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            img.verify()
+        with Image.open(io.BytesIO(raw)) as img:
+            fixed = ImageOps.exif_transpose(img).convert("RGB")
+            fixed.thumbnail((1600, 1600))
+            out = io.BytesIO()
+            fixed.save(out, format="JPEG", quality=88)
+            return Response(content=out.getvalue(), media_type="image/jpeg")
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="הקישור אינו מצביע על תמונה תקינה – נסו 'העתק תמונה' והדבקה (Ctrl+V).",
+        ) from exc
 
 
 def _save_upload(upload: UploadFile, prefix: str) -> tuple[str, str]:
@@ -231,7 +332,7 @@ def create_search(
     city: str = Form(...),
     max_cost_ils: int = Form(500),
     user_email: str = Form(""),
-    inspiration_image: UploadFile = File(...),
+    inspiration_image: Union[UploadFile, str, None] = File(default=None),
     room_image: UploadFile = File(...),
     x_client_id: Optional[str] = Header(default=None),
 ) -> dict[str, Any]:
@@ -248,7 +349,14 @@ def create_search(
     if clean_email and not EMAIL_RE.match(clean_email):
         raise HTTPException(status_code=400, detail="כתובת המייל שהוזנה אינה תקינה")
 
-    insp_url, _ = _save_upload(inspiration_image, "insp")
+    insp_url = ""
+    if (
+        inspiration_image is not None
+        and not isinstance(inspiration_image, str)
+        and hasattr(inspiration_image, "file")
+        and (getattr(inspiration_image, "filename", "") or "").strip()
+    ):
+        insp_url, _ = _save_upload(inspiration_image, "insp")
     room_url, room_hash = _save_upload(room_image, "room")
 
     with get_conn() as conn:
@@ -515,7 +623,8 @@ def _query_catalog(
     order_sql = order_map.get(sort_by, order_map["fit_score"])
 
     sql = f"""
-        SELECT c.*, s.furniture_type, s.city AS user_city, s.room_image_path, s.status AS search_status
+        SELECT c.*, s.furniture_type, s.city AS user_city, s.room_image_path,
+               s.inspiration_image_path, s.status AS search_status
         FROM catalog_items c
         JOIN search_requests s ON c.search_id = s.id
         WHERE {' AND '.join(where)}
@@ -532,12 +641,18 @@ def _query_catalog(
                 d["dimensions_text"] = det_dims
             if not d.get("pickup_details"):
                 d["pickup_details"] = det_pickup
+        has_insp = bool((d.get("inspiration_image_path") or "").strip())
+        d["has_inspiration"] = has_insp
         d["score_breakdown"] = calculate_fit_score_breakdown(
             style_match_level=d.get("style_match_level", "בינונית"),
+            item_condition=d.get("item_condition", "לא צוין"),
             has_valid_image=bool(d.get("image_url")),
             color_match=d.get("color_match", ""),
             shape_match=d.get("shape_match", ""),
             material_style_match=d.get("material_style_match", ""),
+            has_inspiration=has_insp,
+            has_dimensions=bool(d.get("dimensions_text")),
+            description_len=len(d.get("description") or ""),
         )
         out.append(d)
     return out

@@ -201,9 +201,17 @@ def is_allowed_listing_url(url: str) -> bool:
         return False
 
 
+def canonicalize_listing_url(url: str) -> str:
+    """Normalizes http/https and trailing slashes before SHA-256 dedup."""
+    u = (url or "").strip()
+    if u.lower().startswith("http://"):
+        u = "https://" + u[7:]
+    return u.rstrip("/")
+
+
 def fetch_listing_page_details(
     url: str,
-    timeout: int = 12,
+    timeout: int = 8,
 ) -> dict[str, Any]:
     """
     Deterministic HTTP + BeautifulSoup deep scraper for individual Agora/Lamesira ad pages.
@@ -281,7 +289,7 @@ def fetch_listing_page_details(
 
 def verify_image_url_reachable(
     image_url: str,
-    timeout: int = 12,
+    timeout: int = 8,
     cache_key: str = "",
 ) -> tuple[bool, str, str]:
     """
@@ -415,18 +423,30 @@ def extract_attributes_with_gemini(
 
     insp_b64 = _load_small_jpeg_b64(inspiration_image_ref)
     item_b64 = _load_small_jpeg_b64(item_image_ref)
-    has_vision = bool(insp_b64 and item_b64)
+    has_both_vision = bool(insp_b64 and item_b64)
+    has_item_only_vision = bool(item_b64 and not insp_b64)
 
-    vision_instructions = (
-        f'חשוב מאוד: בתמונה 1 (תמונת ההשראה) עשויים להופיע כמה רהיטים בחדר. התמקד אך ורק ברהיט מסוג "{furniture_type}" בתוך תמונה 1 והתעלם מיתר הרהיטים בחדר ההשראה!\n'
-        '- "category_match": true רק אם הרהיט שבתמונה 2 (תמונת המודעה) ובתיאור הוא אכן רהיט שלם מהסוג המבוקש '
-        f'("{furniture_type}") ולא רהיט מקטגוריה אחרת (למשל שולחן כתיבה/ספרייה/שולחן אוכל אינם "שולחן סלון") ולא כיסוי/כרית/חלק שבור; אחרת false.\n'
-        '- "color_match": השווה את הצבע והגוון של הרהיט במודעה (תמונה 2) מול הרהיט המבוקש בתמונה 1. אחד בלבד: "גבוהה", "בינונית", "נמוכה".\n'
-        '- "shape_match": השווה את הצורה, המבנה והפרופורציות (עגול/מלבני/נמוך/גבוה) של הרהיט בתמונה 2 מול הרהיט המבוקש בתמונה 1. אחד בלבד: "גבוהה", "בינונית", "נמוכה".\n'
-        '- "material_style_match": השווה את החומר והסגנון העיצובי (עץ/שיש/בד/מודרני/מינימליסטי/כפרי) בין תמונה 2 לתמונה 1. אחד בלבד: "גבוהה", "בינונית", "נמוכה".\n'
-        '- "visual_style_match": סיכום ההתאמה החזותית הכוללת ("גבוהה", "בינונית", "נמוכה").\n'
-        if has_vision
-        else (
+    if has_both_vision:
+        vision_instructions = (
+            f'חשוב מאוד: בתמונה 1 (תמונת ההשראה) עשויים להופיע כמה רהיטים בחדר. התמקד אך ורק ברהיט מסוג "{furniture_type}" בתוך תמונה 1 והתעלם מיתר הרהיטים בחדר ההשראה!\n'
+            '- "category_match": true רק אם הפריט שבתמונה 2 (תמונת המודעה) ובתיאור הוא אכן פריט שלם מהסוג המבוקש '
+            f'("{furniture_type}") ולא פריט מקטגוריה אחרת (למשל שולחן כתיבה/ספרייה/שולחן אוכל אינם "שולחן סלון") ולא כיסוי/כרית/חלק שבור; אחרת false.\n'
+            '- "color_match": השווה את הצבע והגוון של הפריט במודעה (תמונה 2) מול הפריט המבוקש בתמונה 1. אחד בלבד: "גבוהה", "בינונית", "נמוכה".\n'
+            '- "shape_match": השווה את הצורה, המבנה והפרופורציות (עגול/מלבני/נמוך/גבוה) של הפריט בתמונה 2 מול הפריט המבוקש בתמונה 1. אחד בלבד: "גבוהה", "בינונית", "נמוכה".\n'
+            '- "material_style_match": השווה את החומר והסגנון העיצובי (עץ/שיש/בד/מודרני/מינימליסטי/כפרי) בין תמונה 2 לתמונה 1. אחד בלבד: "גבוהה", "בינונית", "נמוכה".\n'
+            '- "visual_style_match": סיכום ההתאמה החזותית הכוללת ("גבוהה", "בינונית", "נמוכה").\n'
+        )
+    elif has_item_only_vision:
+        vision_instructions = (
+            '- "category_match": true רק אם הפריט המצולם בתמונה המצורפת ובתיאור הוא אכן פריט שלם מהסוג המבוקש '
+            f'("{furniture_type}") ולא פריט מקטגוריה אחרת ולא כיסוי/אביזר/חלק שבור; אחרת false.\n'
+            '- "color_match": "לא צוין"\n'
+            '- "shape_match": "לא צוין"\n'
+            '- "material_style_match": "לא צוין"\n'
+            '- "visual_style_match": "לא צוין"\n'
+        )
+    else:
+        vision_instructions = (
             '- "category_match": true רק אם כותרת ותיאור המודעה מתאימים באמת לסוג המבוקש '
             f'("{furniture_type}") ולא לקטגוריה אחרת או למודעת "מחפש/דרוש"; אחרת false.\n'
             '- "color_match": "לא צוין"\n'
@@ -434,7 +454,6 @@ def extract_attributes_with_gemini(
             '- "material_style_match": "לא צוין"\n'
             '- "visual_style_match": "לא צוין"\n'
         )
-    )
 
     prompt = (
         "חלץ ממודעת רהיט יד שנייה את השדות הבאים כ-JSON תקני בלבד:\n"
@@ -451,8 +470,10 @@ def extract_attributes_with_gemini(
         f"תיאור: {description}\n"
     )
     parts: list[dict[str, Any]] = [{"text": prompt}]
-    if has_vision:
+    if has_both_vision:
         parts.append({"inline_data": {"mime_type": "image/jpeg", "data": insp_b64}})
+        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": item_b64}})
+    elif has_item_only_vision:
         parts.append({"inline_data": {"mime_type": "image/jpeg", "data": item_b64}})
 
     payload = {
@@ -463,7 +484,7 @@ def extract_attributes_with_gemini(
         },
     }
     try:
-        resp = requests.post(url, json=payload, timeout=25)
+        resp = requests.post(url, json=payload, timeout=16)
         if resp.status_code != 200:
             return _deterministic_heuristic_extract(title, description, furniture_type), f"fallback_http_{resp.status_code}"
         data = resp.json()
@@ -475,7 +496,8 @@ def extract_attributes_with_gemini(
             parsed = parsed[0]
         if not isinstance(parsed, dict):
             return _deterministic_heuristic_extract(title, description, furniture_type), "fallback_non_dict"
-        return parsed, ("gemini_vision" if has_vision else "gemini_text")
+        provider_tag = "gemini_vision" if (has_both_vision or has_item_only_vision) else "gemini_text"
+        return parsed, provider_tag
     except Exception:
         return _deterministic_heuristic_extract(title, description, furniture_type), "fallback_parse_error"
 
@@ -514,7 +536,7 @@ def run_process2_enrich(
     providers_seen: set[str] = set()
 
     for m in payload.matches:
-        url_hash = sha256_text(m.listing_url)
+        url_hash = sha256_text(canonicalize_listing_url(m.listing_url))
 
         # Save raw record
         with get_conn(db_path) as conn:
@@ -708,12 +730,17 @@ def run_process2_enrich(
             floor_no_elevator=validated_attrs.floor_no_elevator,
         )
         total_cost = int(m.price_ils + est_delivery)
+        has_insp = bool((search_row.get("inspiration_image_path") or "").strip())
         fit_score = calculate_fit_score(
             style_match_level=effective_style_match,
+            item_condition=validated_attrs.item_condition,
             has_valid_image=True,
             color_match=eff_color,
             shape_match=eff_shape,
             material_style_match=eff_mat,
+            has_inspiration=has_insp,
+            has_dimensions=bool(final_dims),
+            description_len=len(description),
         )
 
         # Persist verified catalog item

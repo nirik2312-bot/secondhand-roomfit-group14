@@ -18,11 +18,21 @@ AGORA_SEARCH_TERMS = {
     "שולחן אוכל": "פינת אוכל",
     "כיסא מחשב": "כיסא",
     "כיסאות": "כיסא",
+    "כיסאות בר": "כיסא בר",
     "מיטה": "מיטה",
+    "שידת לילה": "שידה",
     "ארון": "ארון",
     "שידה / קומודה": "שידה",
     "ספרייה / מדפים": "מדפים",
     "מזנון": "מזנון",
+    "ארון נעליים / מתלה": "ארון נעליים",
+    "שטיח": "שטיח",
+    "מראה": "מראה",
+    "מנורה / גוף תאורה": "מנורה",
+    "הדום / פוף": "פוף",
+    "תמונה / ציור לקיר": "תמונה",
+    "רהיטי מרפסת / גינה": "גינה",
+    "טלוויזיה": "טלויזיה",
 }
 
 FURNITURE_KEYWORDS = {
@@ -33,11 +43,21 @@ FURNITURE_KEYWORDS = {
     "שולחן אוכל": ("שולחן אוכל", "פינת אוכל", "שולחן מטבח"),
     "כיסא מחשב": ("כיסא מחשב", "כסא מחשב", "כיסא משרדי", "כסא משרדי", "כיסא גיימינג", "כסא גיימינג"),
     "כיסאות": ("כיסא", "כסא", "כיסאות", "כסאות", "שרפרף", "שרפרפים"),
+    "כיסאות בר": ("כיסא בר", "כסא בר", "כיסאות בר", "כסאות בר"),
     "מיטה": ("מיטה", "מיטת", "מיטות", "מזרן", "מזרון"),
+    "שידת לילה": ("שידת לילה", "שידות לילה", "שידת מיטה", "שידות מיטה", "שידה ליד המיטה", "שידה קטנה"),
     "ארון": ("ארון", "ארונית", "ארונות", "מלתחה"),
     "שידה / קומודה": ("שידה", "שידות", "קומודה", "שידת", "מגירות"),
     "ספרייה / מדפים": ("ספרייה", "ספריה", "מדף", "מדפים", "כוננית", "כונניות"),
     "מזנון": ("מזנון", "שידת טלוויזיה", "שידת טלויזיה", "ויטרינה"),
+    "ארון נעליים / מתלה": ("ארון נעליים", "ארונית נעליים", "מעמד נעליים", "מתלה מעילים", "מתלה בגדים", "מתלה כניסה", "קולב עומד", "קונסולה"),
+    "שטיח": ("שטיח", "שטיחים", "שטיחון"),
+    "מראה": ("מראה", "מראות"),
+    "מנורה / גוף תאורה": ("מנורה", "מנורת", "מנורות", "גוף תאורה", "גופי תאורה", "אהיל", "עמוד תאורה", "תאורה"),
+    "הדום / פוף": ("הדום", "הדומים", "פוף", "פופים"),
+    "תמונה / ציור לקיר": ("תמונה", "תמונות", "ציור", "ציורים", "קנבס", "מסגרת לתמונה"),
+    "רהיטי מרפסת / גינה": ("מרפסת", "גינה", "פינת ישיבה", "שולחן גינה", "כיסא גינה", "כסא גינה", "ערסל", "נדנדה"),
+    "טלוויזיה": ("טלוויזיה", "טלויזיה", "טלוויזיות", "טלויזיות"),
 }
 
 # Deterministic negative keywords to block cross-category false positives (e.g. bookshelf-desk or lamp in coffee-table search)
@@ -49,15 +69,25 @@ FURNITURE_EXCLUDE_KEYWORDS = {
     "שולחן אוכל": ("כתיבה", "מחשב", "סלון", "קפה", "החתלה", "איפור", "גיהוץ", "מנורת", "מנורה"),
     "כיסא מחשב": ("אוכל", "בר", "תינוק", "בטיחות", "רכב", "אמבטיה"),
     "כיסאות": ("תינוק", "בטיחות", "רכב", "אמבטיה", "גלגלים"),
+    "כיסאות בר": ("תינוק", "בטיחות", "רכב"),
     "מיטה": ("תינוק", "כלב", "חתול", "בובה"),
-    "ארון": ("חשמל", "תקשורת", "מפתחות"),
+    "שידת לילה": ("החתלה", "טלוויזיה", "טלויזיה"),
+    "ארון": ("חשמל", "תקשורת", "מפתחות", "נעליים"),
     "שידה / קומודה": ("החתלה",),
     "ספרייה / מדפים": (),
     "מזנון": (),
+    "ארון נעליים / מתלה": ("קולבים", "כביסה", "מגבות", "מגבת", "מפתחות", "אופניים", "טלוויזיה", "טלויזיה", "גיטרה"),
+    "שטיח": ("רכב", "אמבטיה", "מקלחת", "יוגה", "פעילות", "תינוק", "עכבר", "ריקוד", "מנגן", "דשא", "סינטטי"),
+    "מראה": ("רכב", "אופנוע", "אופניים", "ארון", "שידה", "קומודה", "איפור קטנה", "במראה", "למראה", "ספה", "שולחן", "מיטה", "כיסא", "כורסה", "מזנון"),
+    "מנורה / גוף תאורה": ("רכב", "אופניים", "נורה בלבד", "פנס", "לילה לתינוק", "אקווריום", "מקלדת", "גיימינג", "מחשב"),
+    "הדום / פוף": ("תינוק",),
+    "תמונה / ציור לקיר": ("אלבום", "ללא תמונה", "ללא תמונות", "כמו בתמונה", "תמונות בפרטי", "תמונה בפרטי", "בוואטסאפ", "מצלמה", "ספר", "ספה", "ארון", "שולחן", "מיטה", "כיסא", "כורסה", "מזנון", "שידה"),
+    "רהיטי מרפסת / גינה": ("צינור", "ממטרה", "מכסחת", "דשן", "אדמה", "עציץ", "אדנית", "אדניות", "כלי עבודה", "דשא", "מנגל", "גריל", "בריכה", "בגד", "נעלי", "כלב", "חתול"),
+    "טלוויזיה": ("שידת", "מזנון", "זרוע", "מתקן", "שלט", "כבל", "ממיר", "אנטנה"),
 }
 
 
-# Global negative keywords: block "Wanted" ads, baby gear, lamps & small accessories/parts across ALL furniture categories
+# Global negative keywords: block "Wanted" ads, baby gear & small accessories/parts across ALL categories
 GLOBAL_EXCLUDE_KEYWORDS = (
     "מחפש ",
     "מחפשת ",
@@ -81,8 +111,6 @@ GLOBAL_EXCLUDE_KEYWORDS = (
     "מתאמים ",
     "עגלת ",
     "סלקל",
-    "מנורת שולחן",
-    "אהיל",
     "צעצוע",
     "תחפושת",
 )
@@ -117,7 +145,7 @@ def scan_agora_live_with_status(furniture_type: str, city: str, limit: int = 5) 
     keywords = FURNITURE_KEYWORDS.get(furniture_type, (furniture_type.split()[0],))
     search_url = f"https://www.agora.co.il/toGet.asp?dealType=1&iseek={quote(q)}"
     try:
-        resp = requests.get(search_url, headers=HTTP_HEADERS, timeout=14)
+        resp = requests.get(search_url, headers=HTTP_HEADERS, timeout=10)
         if resp.status_code != 200:
             return results, f"agora=BLOCKED_HTTP_{resp.status_code}"
         resp.encoding = resp.apparent_encoding or "utf-8"
@@ -172,51 +200,56 @@ def scan_lamesira_live_with_status(furniture_type: str, city: str, limit: int = 
     seen_urls: set[str] = set()
     last_err = ""
 
-    for page in (1, 2, 3, 4, 5, 6):
-        search_url = f"https://lemesira.co.il/listings?page={page}"
-        try:
-            resp = requests.get(search_url, headers=HTTP_HEADERS, timeout=14)
-            if resp.status_code != 200:
-                last_err = f"HTTP_{resp.status_code}"
-                continue
-            resp.encoding = resp.apparent_encoding or "utf-8"
-            soup = BeautifulSoup(resp.text, "html.parser")
+    session = requests.Session()
+    session.headers.update(HTTP_HEADERS)
+    try:
+        for page in (1, 2, 3, 4, 5, 6):
+            search_url = f"https://lemesira.co.il/listings?page={page}"
+            try:
+                resp = session.get(search_url, timeout=8)
+                if resp.status_code != 200:
+                    last_err = f"HTTP_{resp.status_code}"
+                    continue
+                resp.encoding = resp.apparent_encoding or "utf-8"
+                soup = BeautifulSoup(resp.text, "html.parser")
 
-            for a in soup.find_all("a", href=True):
-                href = a["href"].strip()
-                if "/listings/" not in href or href.rstrip("/").endswith(("/listings", "/listings/new")):
-                    continue
-                full_url = urljoin("https://lemesira.co.il/", href)
-                title = " ".join(a.get_text(" ", strip=True).split())
-                if len(title) < 4 or title in ("חדש", "למסירה", "צפייה"):
-                    continue
-                if full_url in seen_urls:
-                    continue
-                if not _title_matches_category(title, furniture_type):
-                    continue
-                seen_urls.add(full_url)
-                # Inspect only this card's own text (never climb to a multi-card grid container!)
-                card_text = title
-                if a.parent:
-                    p_txt = " ".join(a.parent.get_text(" ", strip=True).split())
-                    if len(p_txt) <= 260:
-                        card_text = p_txt
-                detected_city = normalize_city(card_text) or ""
-                results.append(
-                    RawMatchInput(
-                        source_site="למסירה",
-                        title=title[:120],
-                        raw_city=detected_city,
-                        style_match_level="בינונית",
-                        listing_url=full_url,
-                        price_ils=0,
+                for a in soup.find_all("a", href=True):
+                    href = a["href"].strip()
+                    if "/listings/" not in href or href.rstrip("/").endswith(("/listings", "/listings/new")):
+                        continue
+                    full_url = urljoin("https://lemesira.co.il/", href)
+                    title = " ".join(a.get_text(" ", strip=True).split())
+                    if len(title) < 4 or title in ("חדש", "למסירה", "צפייה"):
+                        continue
+                    if full_url in seen_urls:
+                        continue
+                    if not _title_matches_category(title, furniture_type):
+                        continue
+                    seen_urls.add(full_url)
+                    # Inspect only this card's own text (never climb to a multi-card grid container!)
+                    card_text = title
+                    if a.parent:
+                        p_txt = " ".join(a.parent.get_text(" ", strip=True).split())
+                        if len(p_txt) <= 260:
+                            card_text = p_txt
+                    detected_city = normalize_city(card_text) or ""
+                    results.append(
+                        RawMatchInput(
+                            source_site="למסירה",
+                            title=title[:120],
+                            raw_city=detected_city,
+                            style_match_level="בינונית",
+                            listing_url=full_url,
+                            price_ils=0,
+                        )
                     )
-                )
-                if len(results) >= limit:
-                    return results, f"lemesira=OK({len(results)})"
-        except Exception as exc:
-            last_err = type(exc).__name__
-            continue
+                    if len(results) >= limit:
+                        return results, f"lemesira=OK({len(results)})"
+            except Exception as exc:
+                last_err = type(exc).__name__
+                continue
+    finally:
+        session.close()
 
     status = f"lemesira=OK({len(results)})" if results else f"lemesira=0_MATCHES({last_err or 'empty'})"
     return results, status

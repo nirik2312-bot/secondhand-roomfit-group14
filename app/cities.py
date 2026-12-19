@@ -177,16 +177,34 @@ def calculate_fit_score_breakdown(
     color_match: str = "",
     shape_match: str = "",
     material_style_match: str = "",
-) -> dict[str, int]:
+    has_inspiration: bool = True,
+    has_dimensions: bool = False,
+    description_len: int = 0,
+) -> dict[str, int | str]:
     """
-    Pure Visual Deterministic DSS Score Breakdown (0-100) — ZERO distance penalty!
-    Distance and delivery cost remain separate filters & sort options so visual fit is crystal clear:
-    - Color & tone match vs inspiration photo: up to 35 pts (גבוהה=35, בינונית=20, נמוכה=5)
-    - Shape & silhouette match vs inspiration photo: up to 35 pts (גבוהה=35, בינונית=20, נמוכה=5)
-    - Material & design style match vs inspiration photo: up to 25 pts (גבוהה=25, בינונית=14, נמוכה=3)
-    - Verified real item photo: 5 pts
+    Pure Deterministic DSS Score Breakdown (0-100) — ZERO distance penalty!
+    Mode 1 (with inspiration photo): Visual fit vs inspiration photo:
+      - Color & tone: up to 35 | Shape & silhouette: up to 35 | Material & style: up to 25 | Verified photo: 5
+    Mode 2 (general search without inspiration photo): Listing quality & completeness:
+      - Condition: up to 45 | Verified photo: 30 | Full dimensions listed: 15 | Detailed description: 10
     """
-    _ = (distance_km, item_condition)  # Kept in signature for compatibility; excluded from visual fit score
+    _ = distance_km
+    if not has_inspiration:
+        cond_map = {"כמו חדש": 45, "טוב": 35, "לא צוין": 25, "דורש תיקון": 10}
+        cond_pts = cond_map.get((item_condition or "לא צוין").strip(), 25)
+        img_pts = 30 if has_valid_image else 0
+        specs_pts = 15 if has_dimensions else 0
+        detail_pts = 10 if description_len >= 40 else (5 if description_len >= 15 else 0)
+        total = max(0, min(100, int(cond_pts + img_pts + specs_pts + detail_pts)))
+        return {
+            "mode": "general",
+            "condition_pts": cond_pts,
+            "image_pts": img_pts,
+            "specs_pts": specs_pts,
+            "detail_pts": detail_pts,
+            "total": total,
+        }
+
     fallback_level = (style_match_level or "בינונית").strip()
     eff_color = (color_match or fallback_level).strip()
     eff_shape = (shape_match or fallback_level).strip()
@@ -202,6 +220,7 @@ def calculate_fit_score_breakdown(
     img_pts = 5 if has_valid_image else 0
     total = max(0, min(100, int(color_pts + shape_pts + material_pts + img_pts)))
     return {
+        "mode": "visual",
         "color_pts": color_pts,
         "shape_pts": shape_pts,
         "material_pts": material_pts,
@@ -218,13 +237,21 @@ def calculate_fit_score(
     color_match: str = "",
     shape_match: str = "",
     material_style_match: str = "",
+    has_inspiration: bool = True,
+    has_dimensions: bool = False,
+    description_len: int = 0,
 ) -> int:
-    return calculate_fit_score_breakdown(
-        style_match_level=style_match_level,
-        distance_km=distance_km,
-        item_condition=item_condition,
-        has_valid_image=has_valid_image,
-        color_match=color_match,
-        shape_match=shape_match,
-        material_style_match=material_style_match,
-    )["total"]
+    return int(
+        calculate_fit_score_breakdown(
+            style_match_level=style_match_level,
+            distance_km=distance_km,
+            item_condition=item_condition,
+            has_valid_image=has_valid_image,
+            color_match=color_match,
+            shape_match=shape_match,
+            material_style_match=material_style_match,
+            has_inspiration=has_inspiration,
+            has_dimensions=has_dimensions,
+            description_len=description_len,
+        )["total"]
+    )
