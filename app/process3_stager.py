@@ -279,8 +279,12 @@ def run_process3_stage_item(
     cache_path = out_dir / cache_filename
     public_url = f"/media/staged/{cache_filename}"
 
-    # STEP 1: DETERMINISTIC CACHE CHECK (Idempotency)
-    if cache_path.exists() and cache_path.stat().st_size >= 4_000:
+    # STEP 1: DETERMINISTIC CACHE CHECK (Idempotency - local disk OR persisted Supabase URL)
+    saved_staged = (item.get("staged_image_path") or "").strip()
+    cloud_cache_hit = saved_staged.startswith("http") and cache_filename in saved_staged
+    local_cache_hit = cache_path.exists() and cache_path.stat().st_size >= 4_000
+    if local_cache_hit or cloud_cache_hit:
+        resolved_cache_url = saved_staged if cloud_cache_hit else public_url
         duration_ms = int((time.perf_counter() - t0) * 1000)
         log_audit(
             run_id=run_id,
@@ -301,7 +305,7 @@ def run_process3_stage_item(
             "ok": True,
             "run_id": run_id,
             "item_id": item_id,
-            "staged_image_url": public_url,
+            "staged_image_url": resolved_cache_url,
             "cache_hit": True,
             "provider_used": "cache",
             "retries_used": 0,
