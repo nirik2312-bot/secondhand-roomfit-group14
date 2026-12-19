@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SecondHand RoomFit – איתור רהיטי יד שנייה והדמיה בחלל שלך</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <!-- Dynamic Quota Alert Banner (shown automatically when remaining <= 100) -->
+  <div id="quotaAlertBanner" class="quota-banner hidden" role="alert">
+    <span class="quota-banner-icon">⚠️</span>
+    <span id="quotaAlertText"></span>
+  </div>
+
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 11V7a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v4"/>
+            <path d="M2 11h20v5a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-5z"/>
+            <path d="M4 18v2"/><path d="M20 18v2"/>
+          </svg>
+        </div>
+        <div>
+          <h1>SecondHand RoomFit</h1>
+          <p class="brand-sub">איתור חכם של רהיטי יד שנייה מאגורה ולמסירה + הדמיה בחלל האמיתי בביתך</p>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="quota-pill" id="quotaPill" title="מעקב מכסת הדמיות חודשית (התראה אוטומטית מתחת ל-100 תמונות)">
+          <span class="dot-indicator" id="quotaDot"></span>
+          <span class="pill-label">מכסת הדמיות:</span>
+          <strong id="quotaPillValue">-- / --</strong>
+        </div>
+      </div>
+    </div>
+
+    <nav class="container tabs" role="tablist">
+      <button class="tab-btn active" data-tab="search" role="tab">
+        <span class="tab-num">1</span> חיפוש חדש
+      </button>
+      <button class="tab-btn" data-tab="catalog" role="tab">
+        <span class="tab-num">2</span> תוצאות והדמיות בחדר <span class="badge" id="catalogCountBadge">0</span>
+      </button>
+      <button class="tab-btn" data-tab="audit" role="tab">
+        <span class="tab-num">3</span> לוג ובקרת איכות <span class="badge badge-warn" id="quarantineCountBadge">0</span>
+      </button>
+    </nav>
+  </header>
+
+  <main class="container main-content">
+    <!-- TAB 1: NEW SEARCH -->
+    <section id="tab-search" class="tab-panel active">
+      <div class="hero-strip">
+        <div class="hero-copy">
+          <h2>מצאו את הרהיט המושלם – וראו איך הוא נראה בחדר שלכם לפני שנוסעים לאסוף</h2>
+          <p>המערכת משלבת 3 תהליכים אוטומטיים: סריקת אגורה ולמסירה, אימות דטרמיניסטי וניקוד התאמה, והדמיה חזותית בחלל האמיתי עם Cache קשיח.</p>
+        </div>
+        <div class="hero-steps">
+          <div class="hero-step"><span class="step-tag">תהליך 1</span> סריקה יומית (Make)</div>
+          <div class="hero-arrow">←</div>
+          <div class="hero-step"><span class="step-tag">תהליך 2</span> שער אימות וניקוד DSS</div>
+          <div class="hero-arrow">←</div>
+          <div class="hero-step"><span class="step-tag">תהליך 3</span> הדמיה בחדר + Cache</div>
+        </div>
+      </div>
+
+      <div class="card form-card">
+        <div class="card-header">
+          <h3>הגדרת חיפוש רהיט חדש</h3>
+          <p class="muted">ממלאים פעם אחת כאן באתר – המערכת תמשיך לסרוק אוטומטית כל ערב ב-20:00 ותתריע למייל כשעולה התאמה חדשה.</p>
+        </div>
+
+        <form id="searchForm" class="search-form">
+          <div class="form-grid">
+            <div class="field">
+              <label for="furnitureType">איזה רהיט מחפשים? *</label>
+              <select id="furnitureType" name="furniture_type" required></select>
+            </div>
+
+            <div class="field">
+              <label for="userCity">עיר יעד בארץ *</label>
+              <select id="userCity" name="city" required></select>
+            </div>
+
+            <div class="field">
+              <label for="maxCost">תקציב הובלה משוער (ש"ח)</label>
+              <input type="number" id="maxCost" name="max_cost_ils" value="450" min="0" max="5000" step="50">
+            </div>
+
+            <div class="field">
+              <label for="userEmail">מייל להתראה יומית (אופציונלי)</label>
+              <input type="email" id="userEmail" name="user_email" placeholder="example@post.bgu.ac.il" dir="ltr">
+            </div>
+          </div>
+
+          <div class="upload-grid">
+            <label class="dropzone" for="inspirationImage" id="inspDropzone">
+              <input type="file" id="inspirationImage" name="inspiration_image" accept="image/*" required class="sr-only">
+              <div class="dropzone-head">
+                <span class="dropzone-badge">1</span>
+                <div>
+                  <div class="dropzone-title">תמונת השראה לסגנון הרצוי *</div>
+                  <div class="dropzone-hint">לחצו כאן לבחירת תמונה (JPG / PNG / WebP)</div>
+                </div>
+              </div>
+              <div class="preview-wrap" id="inspPreviewWrap">
+                <div class="preview-empty">
+                  <span class="preview-icon">🖼️</span>
+                  <span>העלו תמונת השראה של סגנון הרהיט</span>
+                </div>
+              </div>
+            </label>
+
+            <label class="dropzone" for="roomImage" id="roomDropzone">
+              <input type="file" id="roomImage" name="room_image" accept="image/*" required class="sr-only">
+              <div class="dropzone-head">
+                <span class="dropzone-badge">2</span>
+                <div>
+                  <div class="dropzone-title">תמונת החלל האמיתי בבית *</div>
+                  <div class="dropzone-hint">לחצו כאן לבחירת צילום החדר להדמיה</div>
+                </div>
+              </div>
+              <div class="preview-wrap" id="roomPreviewWrap">
+                <div class="preview-empty">
+                  <span class="preview-icon">🏠</span>
+                  <span>העלו צילום של החדר שבו יוצב הרהיט</span>
+                </div>
+              </div>
+            </label>
+          </div>
+
+          <!-- Live Pipeline Progress Bar (visible during execution) -->
+          <div id="pipelineProgress" class="pipeline-progress hidden">
+            <div class="prog-step" id="progStep1"><span class="prog-dot"></span> סריקת אגורה ולמסירה</div>
+            <div class="prog-step" id="progStep2"><span class="prog-dot"></span> שליפת תמונות וחילוץ AI</div>
+            <div class="prog-step" id="progStep3"><span class="prog-dot"></span> שער אימות וניקוד DSS</div>
+            <div class="prog-step" id="progStep4"><span class="prog-dot"></span> שמירה ועדכון גלריה</div>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" id="submitSearchBtn" class="btn btn-primary btn-lg">
+              התחל חיפוש והפעל צינור אוטומטי
+            </button>
+            <span id="searchStatusMsg" class="status-msg"></span>
+          </div>
+        </form>
+      </div>
+
+      <!-- Active / Recent Searches Watchlist -->
+      <div class="card">
+        <div class="card-header row-between">
+          <div>
+            <h3>בקשות חיפוש ומעקב יומי אוטומטי (20:00)</h3>
+            <p class="muted">כל בקשה בסטטוס "מעקב יומי פעיל" נבדקת אוטומטית פעם ביום עד שתלחצו "מצאתי – עצור מעקב".</p>
+          </div>
+          <button class="btn btn-outline btn-sm" id="refreshSearchesBtn">רענן רשימה</button>
+        </div>
+        <div id="searchesList" class="searches-list"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: CATALOG GALLERY & ON-DEMAND ROOM STAGING -->
+    <section id="tab-catalog" class="tab-panel">
+      <div class="card filter-bar">
+        <div class="filter-controls">
+          <div class="field-inline">
+            <label for="filterSearchId">בקשת חיפוש:</label>
+            <select id="filterSearchId">
+              <option value="">כל הבקשות</option>
+            </select>
+          </div>
+
+          <div class="field-inline">
+            <label for="filterSite">אתר מקור:</label>
+            <select id="filterSite">
+              <option value="הכול">הכול (אגורה + למסירה)</option>
+              <option value="אגורה">אגורה</option>
+              <option value="למסירה">למסירה</option>
+            </select>
+          </div>
+
+          <div class="field-inline">
+            <label for="filterMaxDistance">מרחק מקסימלי: <strong id="distValLabel">150 ק"מ</strong></label>
+            <input type="range" id="filterMaxDistance" min="5" max="250" value="150" step="5">
+          </div>
+
+          <div class="field-inline">
+            <label for="filterMaxCost">עלות הובלה עד: <strong id="costValLabel">1,000 ש"ח</strong></label>
+            <input type="range" id="filterMaxCost" min="0" max="1000" value="1000" step="50">
+          </div>
+
+          <div class="field-inline">
+            <label for="sortBy">מיון לפי:</label>
+            <select id="sortBy">
+              <option value="fit_score">מידת התאמה (גבוה לנמוך)</option>
+              <option value="distance_km">קרבה גאוגרפית (קרוב לרחוק)</option>
+              <option value="total_cost_ils">עלות הובלה (נמוך לגבוה)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="filter-actions">
+          <button id="resetFiltersBtn" class="btn btn-outline btn-sm">איפוס סינון</button>
+          <button id="exportCsvBtn" class="btn btn-outline btn-sm">📥 הורד טבלה לאקסל (CSV)</button>
+          <button id="refreshCatalogBtn" class="btn btn-outline btn-sm">↻ רענן תוצאות</button>
+        </div>
+      </div>
+
+      <div id="catalogGrid" class="catalog-grid"></div>
+    </section>
+
+    <!-- TAB 3: AUDIT LOG, SYSTEM HEALTH, QUOTA GUARD & QUARANTINE -->
+    <section id="tab-audit" class="tab-panel">
+      <div class="card health-card">
+        <div class="card-header row-between">
+          <div>
+            <h3>סטטוס רכיבי המערכת והאינטגרציות</h3>
+            <p class="muted">תמונת מצב חיה של כל הרכיבים המחוברים לצינור (שקיפות מלאה לניטור ולבקרת איכות).</p>
+          </div>
+          <button id="refreshAuditBtn" class="btn btn-outline btn-sm">↻ רענן נתונים</button>
+        </div>
+        <div id="systemHealthStrip" class="health-grid"></div>
+      </div>
+
+      <div class="kpi-row">
+        <div class="kpi-card">
+          <div class="kpi-label">הדמיות Gemini החודש</div>
+          <div class="kpi-value" id="kpiGeminiUsed">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">נותרו במכסה (התראה ב-100)</div>
+          <div class="kpi-value" id="kpiRemaining">290</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">נחסכו בזכות Cache (0 ש"ח)</div>
+          <div class="kpi-value kpi-ok" id="kpiCacheHits">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">נחסמו בשער Quarantine</div>
+          <div class="kpi-value kpi-warn" id="kpiQuarantined">0</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>לוג ריצות הצינור (Pipeline Audit Log)</h3>
+          <p class="muted">תיעוד חתום בזמן של כל שלבי הצינור, הניסיונות החוזרים (Exponential Backoff), פגיעות Cache והתראות המכסה.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>מועד</th>
+                <th>מזהה ריצה</th>
+                <th>תהליך</th>
+                <th>טריגר</th>
+                <th>סטטוס</th>
+                <th>ספק / Cache</th>
+                <th>ניסיונות</th>
+                <th>קלט / אושר / נחסם</th>
+                <th>זמן (ms)</th>
+                <th>פירוט</th>
+              </tr>
+            </thead>
+            <tbody id="auditLogBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>תור חריגים (Quarantine – נחסם בשער הבדיקה הדטרמיניסטי)</h3>
+          <p class="muted">מודעות מדומיין זר, כפילויות SHA-256, תמונות לוגו/שבורות או פלט AI לא תקני שנעצרו לפני כניסה לקטלוג.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>מועד</th>
+                <th>תהליך</th>
+                <th>אתר</th>
+                <th>כותרת</th>
+                <th>סיבת דחייה (שער דטרמיניסטי)</th>
+                <th>קישור</th>
+              </tr>
+            </thead>
+            <tbody id="quarantineBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>מפת ארכיטקטורה וחלוקת AI מול קוד דטרמיניסטי (תקציר למערכת חלק ב')</h3>
+          <p class="muted">התאמה מלאה לעקרונות הקורס: TPS, ETL, שער אימות (Data Validation), Quarantine, DSS, Idempotency ו-Fault Tolerance.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>תהליך</th>
+                <th>תפקיד ה-AI (בקצוות בלבד)</th>
+                <th>הליבה הדטרמיניסטית (קוד קשיח)</th>
+                <th>שער בדיקה אחרי המודל</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>תהליך 1 (Make – מחלק א')</strong></td>
+                <td>זיהוי סגנון מתמונת השראה והתאמה מורפולוגית</td>
+                <td>טריגר Webhook + תזמון יומי ב-20:00, שליפת HTML ומניעת כפילויות</td>
+                <td>אימות JSON סגור ואימות דומיין אגורה/למסירה בלבד</td>
+              </tr>
+              <tr>
+                <td><strong>תהליך 2 (Python ETL + DSS)</strong></td>
+                <td>חילוץ מצב, גודל וקומה מתיאור חופשי (Gemini 3.1 Flash-Lite)</td>
+                <td>שליפת תמונת המודעה, מרחק Haversine, עלות הובלה, ציון 0–100 ומייל</td>
+                <td>שער Pydantic (Enum סגור) + Pillow לתמונה + SHA-256 + Quarantine</td>
+              </tr>
+              <tr>
+                <td><strong>תהליך 3 (Room Staging)</strong></td>
+                <td>הצבת הרהיט בחדר (Gemini Image עם 3 ניסיונות -> Pollinations)</td>
+                <td>Cache קשיח (Idempotency), שמירה אטומית ומעקב מכסה (התראה ב-100)</td>
+                <td>שער Pillow (תקינות, ממדים >= 256px, מניעת תמונה ריקה) + Quarantine</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- COMPARISON & DSS SCORE BREAKDOWN MODAL -->
+  <div id="itemModal" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="modalTitle">פרטי מוצר ופירוט ציון DSS</h3>
+          <p class="muted" id="modalSubtitle"></p>
+        </div>
+        <button class="modal-close" id="modalCloseBtn" aria-label="סגור">✕</button>
+      </div>
+
+      <div class="modal-images">
+        <div class="modal-img-box">
+          <div class="modal-img-label">תמונת המודעה המקורית</div>
+          <img id="modalOrigImg" alt="תמונת המודעה">
+        </div>
+        <div class="modal-img-box">
+          <div class="modal-img-label" id="modalRightLabel">תמונת החדר שלך / הדמיה</div>
+          <img id="modalStagedImg" alt="הדמיה בחדר">
+        </div>
+      </div>
+
+      <div class="dss-box">
+        <h4>פירוט חישוב ציון ההתאמה הדטרמיניסטי (DSS – אפס AI בחישוב)</h4>
+        <div class="dss-bars" id="modalDssBars"></div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="modalStageBtn" class="btn btn-accent">הצג לי הדמיה של המוצר בחדר שלי</button>
+        <a id="modalOrigLink" class="btn btn-outline" target="_blank" rel="noopener">מעבר למודעה המקורית ↗</a>
+      </div>
+    </div>
+  </div>
+
+  <footer class="footer">
+    <div class="container">
+      קבוצה 14 – יסודות מערכות מידע (364-1-4141) | אוניברסיטת בן-גוריון בנגב | חלק ב': מערכת מידע עם צינור שעובד
+    </div>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
