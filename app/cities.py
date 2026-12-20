@@ -88,6 +88,41 @@ ISRAEL_CITIES: dict[str, Tuple[float, float]] = {
     "עתלית": (32.687500, 34.938900),
     "ירוחם": (30.987800, 34.931700),
     "מצפה רמון": (30.610000, 34.801700),
+    "אלעד": (32.052200, 34.951100),
+    "אור עקיבא": (32.506900, 34.920600),
+    "בית שאן": (32.497200, 35.497500),
+    "יקנעם עילית": (32.659400, 35.109700),
+    "מודיעין עילית": (31.933300, 35.043900),
+    "מעלות תרשיחא": (33.016700, 35.270800),
+    "שפרעם": (32.805600, 35.169400),
+    "טירה": (32.234200, 34.950300),
+    "כפר שמריהו": (32.186900, 34.822200),
+    "בית דגן": (32.002800, 34.829400),
+    "אזור": (32.023900, 34.806400),
+    "תל שבע": (31.249400, 34.856100),
+    "רהט": (31.392500, 34.754400),
+}
+
+CITY_ALIASES: dict[str, str] = {
+    'ת"א': "תל אביב-יפו",
+    "תל אביב יפו": "תל אביב-יפו",
+    "תל אביב - יפו": "תל אביב-יפו",
+    "תל אביב": "תל אביב-יפו",
+    "יפו": "תל אביב-יפו",
+    "רמת אביב": "תל אביב-יפו",
+    'ב"ש': "באר שבע",
+    'ראשל"צ': "ראשון לציון",
+    'פ"ת': "פתח תקווה",
+    "י-ם": "ירושלים",
+    "טירת הכרמל": "טירת כרמל",
+    "פרדס חנה כרכור": "פרדס חנה",
+    "פרדס חנה-כרכור": "פרדס חנה",
+    "יהוד מונוסון": "יהוד",
+    "יהוד-מונוסון": "יהוד",
+    "מודיעין מכבים רעות": "מודיעין",
+    "מודיעין-מכבים-רעות": "מודיעין",
+    "קדימה-צורן": "קדימה צורן",
+    "קריית חיים": "חיפה",
 }
 
 # Canonical UI city list (deduplicated)
@@ -95,7 +130,7 @@ UI_CITIES = sorted([c for c in ISRAEL_CITIES.keys() if c != "תל אביב"])
 
 
 def normalize_city(raw_city: str) -> Optional[str]:
-    """Deterministically normalize a Hebrew city name against ISRAEL_CITIES."""
+    """Deterministically normalize a Hebrew city name against ISRAEL_CITIES (strict word boundaries, no false partial matches)."""
     if not raw_city:
         return None
     cleaned = (
@@ -110,15 +145,22 @@ def normalize_city(raw_city: str) -> Optional[str]:
         .replace("באר-שבע", "באר שבע")
         .replace("תל-אביב", "תל אביב")
     )
+    cleaned = " ".join(cleaned.split())
+    if cleaned in CITY_ALIASES:
+        return CITY_ALIASES[cleaned]
     if cleaned in ISRAEL_CITIES:
         return "תל אביב-יפו" if cleaned == "תל אביב" else cleaned
-    # Match longest city name first with Hebrew word/prefix boundary (prevents "לוד" inside "קלוד" or "עכו" inside "מעכוב")
+
+    # Check explicit aliases first (longest first, word-boundary safe)
+    for alias in sorted(CITY_ALIASES.keys(), key=len, reverse=True):
+        pat = rf"(?:^|[\s,·.\-:/()\"'•])[במלכה]?{re.escape(alias)}(?:$|[\s,·.\-:/()\"'•!?])"
+        if re.search(pat, cleaned):
+            return CITY_ALIASES[alias]
+
+    # Match longest canonical city name first with Hebrew word/prefix boundary (prevents "לוד" inside "קלוד" or "קריית" -> wrong city)
     for city in sorted(ISRAEL_CITIES.keys(), key=len, reverse=True):
         pat = rf"(?:^|[\s,·.\-:/()\"'•])[במלכה]?{re.escape(city)}(?:$|[\s,·.\-:/()\"'•!?])"
         if re.search(pat, cleaned):
-            return "תל אביב-יפו" if city == "תל אביב" else city
-    for city in sorted(ISRAEL_CITIES.keys(), key=len, reverse=True):
-        if len(cleaned) >= 4 and cleaned in city:
             return "תל אביב-יפו" if city == "תל אביב" else city
     return None
 

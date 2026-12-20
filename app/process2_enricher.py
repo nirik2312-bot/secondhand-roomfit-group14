@@ -1,20 +1,24 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import io
+import ipaddress
 import json
 import re
 import sqlite3
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Literal, Optional
-from urllib.parse import urljoin, urlparse
+from typing import Any, Callable, Literal, Optional
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import requests
 from bs4 import BeautifulSoup
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field, ValidationError, field_validator
+
+Image.MAX_IMAGE_PIXELS = 50_000_000
 
 from app.cities import (
     calculate_fit_score,
@@ -99,7 +103,9 @@ class ExtractedAttributesGate(BaseModel):
     neighborhood: str = Field(default="", max_length=80)
     short_summary_he: str = Field(default="", max_length=240)
     dimensions_text: str = Field(default="", max_length=140)
+    estimated_dimensions_cm: str = Field(default="", max_length=120)
     pickup_details: str = Field(default="", max_length=140)
+    best_photo_index: int = Field(default=0, ge=0, le=3)
     category_match: bool = True
     visual_style_match: Literal["גבוהה", "בינונית", "נמוכה", "לא צוין"] = "לא צוין"
     color_match: Literal["גבוהה", "בינונית", "נמוכה", "לא צוין"] = "לא צוין"
@@ -145,14 +151,47 @@ class ExtractedAttributesGate(BaseModel):
             return "לא צוין"
         return {"גבוה": "גבוהה", "בינוני": "בינונית", "נמוך": "נמוכה"}.get(s, s)
 
+    @field_validator("best_photo_index", mode="before")
+    @classmethod
+    def coerce_best_photo_index(cls, v: Any) -> int:
+        try:
+            idx = int(v)
+            return idx if 0 <= idx <= 3 else 0
+        except Exception:
+            return 0
+
     @field_validator("neighborhood", mode="before")
     @classmethod
     def clean_neighborhood(cls, v: Any) -> str:
         return str(v or "").strip()[:80]
 
-    @field_validator("dimensions_text", "pickup_details", mode="before")
+    @field_validator("dimensions_text", "estimated_dimensions_cm", mode="before")
     @classmethod
-    def clean_spec(cls, v: Any) -> str:
+    def clean_dims_spec(cls, v: Any) -> str:
+        s = str(v or "").strip()[:140]
+        low = s.lower()
+        empty_markers = (
+            "לא צוין",
+            "לא מופיע",
+            "אין מידות",
+            "ללא מידות",
+            "לא ידוע",
+            "לא נמסר",
+            "אין פרטים",
+            "בתמונות",
+            "none",
+            "null",
+            "n/a",
+        )
+        if not s or low in ("אין", "ללא", "-", "–", "—") or any(m in low for m in empty_markers):
+            return ""
+        if not re.search(r"\d", s):
+            return ""
+        return s
+
+    @field_validator("pickup_details", mode="before")
+    @classmethod
+    def clean_pickup_spec(cls, v: Any) -> str:
         s = str(v or "").strip()[:140]
         if s.lower() in ("לא צוין", "אין", "ללא", "none", "null", "n/a", "-", "–", "—"):
             return ""
@@ -162,6 +201,123 @@ class ExtractedAttributesGate(BaseModel):
     @classmethod
     def clean_summary(cls, v: Any) -> str:
         return str(v or "").strip()[:240]
+
+
+# Deterministic physical sanity bounds (min_cm, max_cm) for ANY single dimension axis per furniture category.
+# Prevents hallucinated phone numbers, years, miniature (3 cm) or giant (900 cm) estimates from ever reaching UI/staging.
+FURNITURE_DIM_BOUNDS_CM: dict[str, tuple[int, int]] = {
+    "ספה": (45, 360),
+    "כורסה": (45, 160),
+    "שולחן סלון": (25, 180),
+    "שולחן כתיבה": (40, 220),
+    "שולחן אוכל": (55, 320),
+    "כיסא מחשב": (40, 145),
+    "כיסאות": (35, 125),
+    "כיסאות בר": (30, 125),
+    "מיטה": (25, 250),
+    "שידת לילה": (25, 95),
+    "ארון": (30, 340),
+    "שידה / קומודה": (25, 240),
+    "ספרייה / מדפים": (15, 260),
+    "מזנון": (25, 260),
+    "ארון נעליים / מתלה": (15, 220),
+    "שטיח": (50, 420),
+    "מראה": (25, 240),
+    "מנורה / גוף תאורה": (12, 230),
+    "הדום / פוף": (25, 130),
+    "תמונה / ציור לקיר": (20, 220),
+    "רהיטי מרפסת / גינה": (35, 320),
+    "טלוויזיה": (3, 210),
+}
+
+ESTIMATE_TAG = "(הערכה חזותית)"
+
+
+def is_estimated_dimensions(dims_text: str) -> bool:
+    s = (dims_text or "").strip()
+    if not s:
+        return False
+    return (
+        "הערכה" in s
+        or "משוער" in s
+        or "בערך" in s
+        or s.startswith("~")
+        or bool(re.search(r"(?:^|\s)כ-\d", s))
+    )
+
+
+def has_verified_dimensions(dims_text: str) -> bool:
+    s = (dims_text or "").strip()
+    return bool(s) and not is_estimated_dimensions(s)
+
+
+def sanitize_estimated_dimensions(raw_est: str, furniture_type: str) -> str:
+    """
+    Deterministic physical-bounds gate for AI visual dimension estimates.
+    Accepts structured axes (רוחב/אורך/עומק/גובה/קוטר) or WxDxH / WxH patterns,
+    validates every number against realistic cm bounds for the furniture type,
+    and tags the output explicitly with '(הערכה חזותית)' so estimates are never confused with seller facts.
+    Returns '' if unparseable or physically implausible.
+    """
+    s = (raw_est or "").strip()
+    if not s:
+        return ""
+    # Strip any pre-existing estimate labels, Hebrew כ- prefix, or tildes before re-formatting cleanly
+    s = re.sub(r"\(?\s*(?:הערכה(?:\s+חזותית)?|משוער(?:ות)?|בערך)\s*\)?", "", s)
+    s = re.sub(r"(?:^|(?<=[\s:·]))כ-(?=\d)", "", s).replace("~", "").strip()
+    min_cm, max_cm = FURNITURE_DIM_BOUNDS_CM.get(furniture_type, (15, 320))
+
+    def _to_cm(num_str: str, unit_str: str) -> Optional[int]:
+        try:
+            val = float(num_str.replace(",", "."))
+        except Exception:
+            return None
+        u = (unit_str or "").strip().lower()
+        if u in ("מ'", "מ", "מטר", "מטרים", "m"):
+            val *= 100.0
+        cm = int(round(val))
+        if cm < min_cm or cm > max_cm:
+            return None
+        return cm
+
+    parts: list[str] = []
+    seen_axes: set[str] = set()
+    axis_re = re.compile(
+        r"(רוחב|אורך|עומק|גובה|קוטר)\s*[:\-–~]?\s*(\d+(?:[.,]\d+)?)\s*(ס\"מ|ס''מ|סמ|מ'|מטר|מטרים|cm|m)?"
+    )
+    for m in axis_re.finditer(s):
+        axis, num_s, unit_s = m.group(1), m.group(2), m.group(3) or ""
+        if axis in seen_axes:
+            continue
+        cm = _to_cm(num_s, unit_s)
+        if cm is None:
+            return ""  # Any physically absurd axis rejects the whole estimate cleanly
+        seen_axes.add(axis)
+        parts.append(f"{axis} ~{cm}")
+
+    if len(parts) >= 2:
+        return f'{" · ".join(parts)} ס"מ {ESTIMATE_TAG}'[:140]
+    if len(parts) == 1 and ("קוטר" in parts[0] or furniture_type in ("מראה", "מנורה / גוף תאורה", "שטיח")):
+        return f'{parts[0]} ס"מ {ESTIMATE_TAG}'[:140]
+
+    # Fallback: WxDxH or WxH compact numeric form (e.g. "120x45x75" or "1.8x0.85x0.8 מ'")
+    mx = re.search(
+        r"(?:^|[\s,(])(\d+(?:[.,]\d+)?)\s*[xX×*]\s*(\d+(?:[.,]\d+)?)(?:\s*[xX×*]\s*(\d+(?:[.,]\d+)?))?\s*(ס\"מ|ס''מ|סמ|מ'|מטר|מטרים|cm|m)?(?=$|[\s,.;:()\-–])",
+        s,
+    )
+    if mx:
+        unit_s = mx.group(4) or ""
+        nums = [mx.group(1), mx.group(2)] + ([mx.group(3)] if mx.group(3) else [])
+        cms: list[int] = []
+        for n in nums:
+            cm = _to_cm(n, unit_s)
+            if cm is None:
+                return ""
+            cms.append(cm)
+        joined = "×".join(str(c) for c in cms)
+        return f'~{joined} ס"מ {ESTIMATE_TAG}'[:140]
+
+    return ""
 
 
 def extract_structured_specs(title: str, description: str) -> tuple[str, str]:
@@ -247,21 +403,59 @@ def is_listing_sold_or_inactive(title: str, description: str) -> bool:
     return any(phrase in blob for phrase in SOLD_OR_INACTIVE_PHRASES)
 
 
+_TRACKING_QUERY_KEYS = {
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "fbclid",
+    "gclid",
+    "yclid",
+    "ref",
+    "ref_src",
+    "mc_cid",
+    "mc_eid",
+}
+
+
 def is_allowed_listing_url(url: str) -> bool:
-    """Deterministic domain check (prevents foreign sites like giventake.net)."""
+    """Strict deterministic domain allowlist (blocks foreign sites, userinfo '@' tricks, backslashes, non-HTTP)."""
     try:
-        parsed = urlparse(url.strip())
+        raw = (url or "").strip()
+        if not raw or "\\" in raw:
+            return False
+        parsed = urlparse(raw)
         if parsed.scheme not in ("http", "https"):
             return False
-        host = (parsed.hostname or "").lower()
-        return any(host == d or host.endswith("." + d) for d in ALLOWED_DOMAINS)
+        if parsed.username or parsed.password:
+            return False
+        host = (parsed.hostname or "").lower().rstrip(".")
+        return host in ALLOWED_DOMAINS
     except Exception:
         return False
 
 
 def canonicalize_listing_url(url: str) -> str:
-    """Normalizes http/https and trailing slashes before SHA-256 dedup."""
+    """Normalizes scheme, lowercase host, trailing slash, removes #fragment & tracking params before SHA-256 dedup."""
     u = (url or "").strip()
+    if not u:
+        return ""
+    try:
+        p = urlparse(u)
+        if p.scheme.lower() in ("http", "https") and p.hostname:
+            host = p.hostname.lower().rstrip(".")
+            netloc = f"{host}:{p.port}" if p.port and p.port not in (80, 443) else host
+            path = p.path.rstrip("/") or ""
+            filtered_q = [
+                (k, v)
+                for k, v in parse_qsl(p.query, keep_blank_values=False)
+                if k.lower() not in _TRACKING_QUERY_KEYS
+            ]
+            query = urlencode(sorted(filtered_q))
+            return urlunparse(("https", netloc, path, "", query, ""))
+    except Exception:
+        pass
     if u.lower().startswith("http://"):
         u = "https://" + u[7:]
     return u.rstrip("/")
@@ -388,6 +582,24 @@ def fetch_listing_page_details(
         return {"ok": False, "error": f"FETCH_ERROR: {exc}"}
 
 
+def _is_internal_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or h in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or h.endswith((".local", ".internal")):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return bool(
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        )
+    except ValueError:
+        return False
+
+
 def verify_image_url_reachable(
     image_url: str,
     timeout: int = 8,
@@ -411,7 +623,19 @@ def verify_image_url_reachable(
         from PIL import Image
         from app.config import UPLOADS_DIR
 
+        parsed_img = urlparse(image_url.strip())
+        if parsed_img.scheme not in ("http", "https") or not parsed_img.hostname or parsed_img.username or parsed_img.password or "\\" in image_url:
+            return False, "INVALID_IMAGE_URL_SCHEME", ""
+        img_host = parsed_img.hostname.lower()
+        if _is_internal_host(img_host):
+            return False, "INTERNAL_IMAGE_HOST_BLOCKED", ""
+
         resp = requests.get(image_url, headers=HTTP_HEADERS, timeout=timeout, allow_redirects=True)
+        final_url = getattr(resp, "url", "") or image_url
+        if final_url:
+            fp = urlparse(final_url)
+            if _is_internal_host(fp.hostname or ""):
+                return False, "INTERNAL_REDIRECT_BLOCKED", ""
         if resp.status_code != 200:
             # Cloud geo-block fallback: verified Agora CDN deal photos still render in Israeli browsers
             if "cdn.agora.co.il/deals_images/" in image_url.lower() and resp.status_code in (403, 429, 503):
@@ -420,12 +644,17 @@ def verify_image_url_reachable(
         raw = resp.content
         if not raw or len(raw) < 2_000:
             return False, f"IMAGE_TOO_SMALL:{len(raw)}B", ""
+        if len(raw) > 12 * 1024 * 1024:
+            return False, f"IMAGE_TOO_LARGE:{len(raw)}B", ""
         with Image.open(BytesIO(raw)) as img:
             rgb = ImageOps.exif_transpose(img).convert("RGB")
-            rgb.thumbnail((1024, 1024))
-            fname = f"prod_{(cache_key or sha256_text(image_url))[:16]}.jpg"
-            dest = UPLOADS_DIR / fname
-            rgb.save(dest, format="JPEG", quality=88)
+            try:
+                rgb.thumbnail((1024, 1024))
+                fname = f"prod_{(cache_key or sha256_text(image_url))[:16]}.jpg"
+                dest = UPLOADS_DIR / fname
+                rgb.save(dest, format="JPEG", quality=88)
+            finally:
+                rgb.close()
         public_img_url = persist_media_file(dest, "uploads", "image/jpeg")
         return True, "OK", public_img_url
     except Exception as exc:
@@ -484,24 +713,32 @@ def _load_small_jpeg_b64(
         from app.config import UPLOADS_DIR
 
         if image_ref.startswith("/media/uploads/"):
-            raw = (UPLOADS_DIR / image_ref.split("/media/uploads/", 1)[1]).read_bytes()
-        elif image_ref.startswith("http"):
+            rel_name = image_ref.split("/media/uploads/", 1)[1]
+            root = UPLOADS_DIR.resolve()
+            candidate = (root / rel_name).resolve()
+            if not candidate.is_relative_to(root) or not candidate.is_file():
+                return None
+            raw = candidate.read_bytes()
+        elif image_ref.startswith(("http://", "https://")):
+            parsed_ref = urlparse(image_ref)
+            if _is_internal_host(parsed_ref.hostname or ""):
+                return None
             getter = session.get if session is not None else requests.get
             r = getter(image_ref, headers=HTTP_HEADERS, timeout=timeout)
             if r.status_code != 200 or not r.content or len(r.content) > 10 * 1024 * 1024:
                 return None
             raw = r.content
         else:
-            p = Path(image_ref)
-            if not p.exists():
-                return None
-            raw = p.read_bytes()
+            return None
         with Image.open(io.BytesIO(raw)) as img:
             rgb = ImageOps.exif_transpose(img).convert("RGB")
-            rgb.thumbnail((max_dim, max_dim))
-            out = io.BytesIO()
-            rgb.save(out, format="JPEG", quality=80)
-            return base64.b64encode(out.getvalue()).decode("ascii")
+            try:
+                rgb.thumbnail((max_dim, max_dim))
+                out = io.BytesIO()
+                rgb.save(out, format="JPEG", quality=80)
+                return base64.b64encode(out.getvalue()).decode("ascii")
+            finally:
+                rgb.close()
     except Exception:
         return None
 
@@ -532,7 +769,7 @@ def extract_attributes_with_gemini(
 
     insp_b64 = _load_small_jpeg_b64(inspiration_image_ref, max_dim=512, timeout=6)
     item_b64 = _load_small_jpeg_b64(item_image_ref, max_dim=640, timeout=6)
-    extra_b64s: list[str] = []
+    loaded_extras: list[tuple[str, str]] = []
     if extra_image_refs:
         extra_t0 = time.perf_counter()
         sess = requests.Session()
@@ -542,18 +779,20 @@ def extract_attributes_with_gemini(
                     break  # Hard 6s wall-clock cap on extra gallery downloads
                 b64 = _load_small_jpeg_b64(ref, max_dim=768, timeout=4, session=sess)
                 if b64:
-                    extra_b64s.append(b64)
+                    loaded_extras.append((ref, b64))
         finally:
             sess.close()
+    extra_b64s = [b64 for _, b64 in loaded_extras]
 
     has_both_vision = bool(insp_b64 and item_b64)
     has_item_only_vision = bool(item_b64 and not insp_b64)
     extra_note = (
-        f"מצורפות גם {len(extra_b64s)} תמונות נוספות מאותה מודעה (תמונות המשך). "
+        f"מצורפות בסך הכול {1 + len(extra_b64s)} תמונות של המודעה (אינדקס 0 = תמונת המודעה הראשית, ואינדקסים 1..{len(extra_b64s)} = תמונות ההמשך לפי הסדר). "
         "סרוק בעיון את כל תמונות ההמשך וקרא מהן כל טקסט, מידה, מותג, דגם, מדבקה, צילום מסך של מידות, אביזרים או הערות של המוכר (במיוחד אם בטקסט כתוב 'פרטים בתמונות' / 'הפירוט בתמונות'). "
-        "שים לב: את צבע/צורה/סגנון/קטגוריית המוצר שפוט לפי התמונה הראשית של המוצר – שקופית טקסט או רקע של חדר בתמונות ההמשך אינם פוסלים את המוצר ואינם מורידים ציון צבע!\n"
+        f'- "best_photo_index": בחר מספר שלם בין 0 ל-{len(extra_b64s)} המציין איזו מתמונות המודעה מציגה את המוצר בצורה המחמיאה, השלמה והברורה ביותר מבחוץ (זווית חזיתית או 3/4, רואים את כל הפריט שלם, דלתות/מגירות סגורות – לעולם אל תבחר שקופית טקסט, לא תמונת גב/צד צר, לא פנים-ארון פתוח ולא תקריב של פגם/מדבקה!). אם אינדקס 0 כבר הכי מחמיא – החזר 0.\n'
+        "שים לב: את צבע/צורה/סגנון/קטגוריית המוצר שפוט לפי התמונה הכי טובה של המוצר – שקופית טקסט או רקע של חדר בתמונות ההמשך אינם פוסלים את המוצר ואינם מורידים ציון צבע!\n"
         if extra_b64s
-        else "אם מופיע טקסט, מידה, מדבקה או מותג בתוך תמונת המודעה – קרא אותו ושלב אותו בנתונים.\n"
+        else '- "best_photo_index": 0\nאם מופיע טקסט, מידה, מדבקה או מותג בתוך תמונת המודעה – קרא אותו ושלב אותו בנתונים.\n'
     )
 
     if has_both_vision:
@@ -593,7 +832,8 @@ def extract_attributes_with_gemini(
         '- "size_class": אחד מהערכים המדויקים בלבד: "קטן", "בינוני", "גדול"\n'
         '- "floor_no_elevator": true או false\n'
         '- "neighborhood": שם השכונה אם מוזכר, אחרת מחרוזת ריקה\n'
-        '- "dimensions_text": כל המידות שמופיעות בטקסט או בתמונות המודעה, מסודרות בצורה נקייה ואחידה (למשל "רוחב 143 · עומק 41 · גובה 64 ס\\"מ" או "רוחב 103 · גובה 69 ס\\"מ"). אם המידות כתובות בצורה מבולגנת כמו 69*103 סדר אותן נקי; אל תשמיט אף מידה! אם אין מידות בכלל החזר מחרוזת ריקה\n'
+        '- "dimensions_text": כל המידות שמופיעות במפורש בטקסט או בתמונות המודעה, מסודרות בצורה נקייה ואחידה (למשל "רוחב 143 · עומק 41 · גובה 64 ס\\"מ" או "רוחב 103 · גובה 69 ס\\"מ"). אם המידות כתובות בצורה מבולגנת כמו 69*103 סדר אותן נקי; אל תשמיט אף מידה! אם אין מידות מוצהרות במודעה החזר מחרוזת ריקה (אל תמציא כאן הערכה!)\n'
+        '- "estimated_dimensions_cm": רק אם "dimensions_text" ריק וראית בבירור את הפריט בתמונת המודעה – שער את המידות החיצוניות הסבירות שלו בס"מ לפי עוגנים חזותיים בצילום (מרצפות 30–60 ס"מ, משקוף דלת ~200x80 ס"מ, שקע קיר, רהיטים סמוכים או מספר מושבים/דלתות/מגירות), בפורמט מדויק "רוחב X · עומק Y · גובה Z ס\\"מ" (או "רוחב X · גובה Y ס\\"מ" לתמונה/מראה/טלוויזיה). אם כבר יש מידות ב-"dimensions_text" או שלא ניתן להעריך מהתמונה – החזר מחרוזת ריקה\n'
         '- "pickup_details": פרטי איסוף חשובים אם מופיעים בטקסט או בתמונות (קומה, יש/ללא מעלית, נדרש/ללא פירוק) בפורמט קצר למשל "קומה 3 · יש מעלית · ללא פירוק"; אחרת מחרוזת ריקה\n'
         '- "short_summary_he": תיאור נקי, מסודר ומועיל בעברית עד 210 תווים שמרכז את כל המידע החשוב מהטקסט ומהתמונות: מותג/דגם, מידות מסודרות, תכונות מיוחדות (לא חכמה / נפתחת למיטה / ארגז מצעים / מדפים), אביזרים נלווים (שלט, מתקן תלייה, מזרן) ופגמים אם יש. אל תכתוב משפטים ריקים כמו "למסירה בחינם בעיר X" או "פרטים נוספים בתמונות" – שלוף וכתוב את הפרטים עצמם!\n'
         f"{vision_instructions}\n"
@@ -621,30 +861,44 @@ def extract_attributes_with_gemini(
                 "responseMimeType": "application/json",
             },
         }
-        try:
-            resp = requests.post(url, json=payload, timeout=req_timeout)
-            if resp.status_code != 200:
-                return None, f"fallback_http_{resp.status_code}"
-            data = resp.json()
-            text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-            if text.startswith("```"):
-                text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
-            parsed = json.loads(text)
-            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
-                parsed = parsed[0]
-            if not isinstance(parsed, dict):
-                return None, "fallback_non_dict"
-            return parsed, "ok"
-        except Exception:
-            return None, "fallback_parse_error"
+        last_err = "fallback_parse_error"
+        for attempt in range(2):
+            try:
+                resp = requests.post(url, json=payload, timeout=req_timeout)
+                if resp.status_code == 429 and attempt == 0:
+                    last_err = "fallback_http_429"
+                    time.sleep(5.0)
+                    continue
+                if resp.status_code != 200:
+                    return None, f"fallback_http_{resp.status_code}"
+                data = resp.json()
+                text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                if text.startswith("```"):
+                    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
+                parsed = json.loads(text)
+                if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                    parsed = parsed[0]
+                if not isinstance(parsed, dict):
+                    return None, "fallback_non_dict"
+                return parsed, "ok"
+            except Exception:
+                last_err = "fallback_parse_error"
+                break
+        return None, last_err
 
     parsed, err_code = _invoke_gemini(full_parts, 18 if extra_b64s else 15)
-    # Graceful degradation: if multi-image payload failed, retry cleanly with primary image(s) only!
-    if parsed is None and extra_b64s:
+    # Graceful degradation: if multi-image payload failed (non-429), retry cleanly with primary image(s) only!
+    if parsed is None and extra_b64s and err_code != "fallback_http_429":
         parsed, err_code = _invoke_gemini(base_parts, 14)
 
     if parsed is None:
         return _deterministic_heuristic_extract(title, description, furniture_type), err_code
+    try:
+        best_idx = int(parsed.get("best_photo_index") or 0)
+    except Exception:
+        best_idx = 0
+    if 1 <= best_idx <= len(loaded_extras):
+        parsed["_best_photo_url"] = loaded_extras[best_idx - 1][0]
     provider_tag = "gemini_vision" if (has_both_vision or has_item_only_vision) else "gemini_text"
     return parsed, provider_tag
 
@@ -654,6 +908,9 @@ def run_process2_enrich(
     *,
     db_path: Path | None = None,
     skip_network_fetch: bool = False,
+    max_items: int = 50,
+    time_budget_s: float = 70.0,
+    progress_cb: Optional[Callable[[int, int, int], None]] = None,
 ) -> dict[str, Any]:
     """
     Executes Process 2 end-to-end:
@@ -683,9 +940,45 @@ def run_process2_enrich(
     providers_seen: set[str] = set()
     budget_stopped = False
 
-    for idx, m in enumerate(payload.matches[:15]):
-        # Hard 70s wall-clock guard per batch so Make/Web never hits Render's 100s HTTP proxy timeout
-        if idx > 0 and (time.perf_counter() - t0) > 70.0:
+    batch_matches = payload.matches[: max(1, int(max_items))]
+    total_batch = len(batch_matches)
+    if progress_cb:
+        progress_cb(0, total_batch, 0)
+
+    # Pre-fetch listing pages concurrently (I/O-bound) before sequential Gemini pacing
+    # Cuts 20-item full-site scrape latency by ~2-3x without spiking Gemini 15 RPM rate limit!
+    prefetched_pages: dict[str, dict[str, Any]] = {}
+    if not skip_network_fetch and len(batch_matches) > 1:
+        urls_to_prefetch: list[str] = []
+        seen_pf: set[str] = set()
+        for cand in batch_matches:
+            if not is_allowed_listing_url(cand.listing_url):
+                continue
+            cu = canonicalize_listing_url(cand.listing_url)
+            if cu not in seen_pf:
+                seen_pf.add(cu)
+                urls_to_prefetch.append(cand.listing_url)
+        if urls_to_prefetch:
+            pf_t0 = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=min(4, len(urls_to_prefetch))) as pool:
+                fut_map = {pool.submit(fetch_listing_page_details, u, 7): u for u in urls_to_prefetch}
+                try:
+                    for fut in as_completed(fut_map, timeout=18.0):
+                        u = fut_map[fut]
+                        try:
+                            prefetched_pages[u] = fut.result(timeout=1.0)
+                        except Exception:
+                            pass
+                        if (time.perf_counter() - pf_t0) > 18.0:
+                            break
+                except Exception:
+                    pass
+
+    for idx, m in enumerate(batch_matches):
+        if progress_cb and idx > 0:
+            progress_cb(idx, total_batch, len(approved_items))
+        # Wall-clock guard per batch (70s for sync Make webhooks, up to 240s for async background full-site scans)
+        if idx > 0 and (time.perf_counter() - t0) > time_budget_s:
             budget_stopped = True
             break
         url_hash = sha256_text(canonicalize_listing_url(m.listing_url))
@@ -747,20 +1040,16 @@ def run_process2_enrich(
             quarantined_count += 1
             continue
 
-        # Deep fetch real image, extra gallery photos, full description & authoritative listing city
-        # Also fetch when Make pre-supplied a short description or one pointing to extra photos ("בתמונות")!
+        # Always deep-fetch the listing page (when network is enabled) so we get extra gallery photos,
+        # full description & authoritative listing city even if Make pre-supplied a short snippet.
         image_url = (m.image_url or "").strip()
         description = (m.description or "").strip()
         extra_image_urls: list[str] = []
         page_city = ""
-        wants_deep_page = (
-            not image_url
-            or not description
-            or len(description) < 60
-            or any(k in description for k in ("בתמונות", "בתמונה", "לפי התמונות"))
-        )
-        if not skip_network_fetch and wants_deep_page:
-            page_info = fetch_listing_page_details(m.listing_url)
+        if not skip_network_fetch:
+            page_info = prefetched_pages.get(m.listing_url)
+            if page_info is None:
+                page_info = fetch_listing_page_details(m.listing_url)
             if page_info.get("ok"):
                 image_url = image_url or page_info.get("image_url", "")
                 if len(page_info.get("description", "")) > len(description):
@@ -866,6 +1155,15 @@ def run_process2_enrich(
             quarantined_count += 1
             continue
 
+        # GATE 5C: Deterministic Best-Photo Upgrade Gate
+        # If Gemini Vision identified a more flattering exterior photo among the listing's gallery images,
+        # verify & persist it cleanly; on any error keep the verified original photo untouched.
+        best_photo_url = str(raw_attrs.get("_best_photo_url") or "").strip() if isinstance(raw_attrs, dict) else ""
+        if best_photo_url and not skip_network_fetch:
+            best_ok, _, resolved_best_url = verify_image_url_reachable(best_photo_url, cache_key=f"{url_hash}_best")
+            if best_ok and resolved_best_url:
+                image_url = resolved_best_url
+
         effective_style_match = (
             validated_attrs.visual_style_match
             if validated_attrs.visual_style_match != "לא צוין"
@@ -876,13 +1174,22 @@ def run_process2_enrich(
         eff_mat = "" if validated_attrs.material_style_match == "לא צוין" else validated_attrs.material_style_match
 
         # Zero-loss smart merge for dimensions & pickup specs:
-        # Prefer AI's cleanly organized dimensions (including OCR from extra photos!) unless deterministic regex found MORE numbers.
+        # 1. Prefer verified seller/OCR dimensions (ignoring any accidental AI estimate tag inside dimensions_text)
+        # 2. If seller provided NO dimensions at all AND Gemini Vision inspected the photo, apply bounded visual estimate
         det_dims, det_pickup = extract_structured_specs(m.title, description)
-        ai_dims = (validated_attrs.dimensions_text or "").strip()
+        raw_ai_dims = (validated_attrs.dimensions_text or "").strip()
+        ai_dims = "" if is_estimated_dimensions(raw_ai_dims) else raw_ai_dims
         ai_pickup = (validated_attrs.pickup_details or "").strip()
         ai_num_cnt = len(re.findall(r"\d+", ai_dims))
         det_num_cnt = len(re.findall(r"\d+", det_dims))
-        final_dims = ai_dims if (ai_dims and ai_num_cnt >= det_num_cnt) else (det_dims or ai_dims)
+        verified_dims = ai_dims if (ai_dims and ai_num_cnt >= det_num_cnt) else (det_dims or ai_dims)
+        if verified_dims:
+            final_dims = verified_dims
+        elif provider_label == "gemini_vision":
+            est_candidate = validated_attrs.estimated_dimensions_cm or (raw_ai_dims if is_estimated_dimensions(raw_ai_dims) else "")
+            final_dims = sanitize_estimated_dimensions(est_candidate, furniture_type)
+        else:
+            final_dims = ""
         final_pickup = ai_pickup if (ai_pickup and len(ai_pickup) >= len(det_pickup)) else (det_pickup or ai_pickup)
 
         # PURE DETERMINISTIC CORE (ZERO AI): Distance, Delivery Cost, Pure Visual Fit Score
@@ -905,7 +1212,7 @@ def run_process2_enrich(
             shape_match=eff_shape,
             material_style_match=eff_mat,
             has_inspiration=has_insp,
-            has_dimensions=bool(final_dims),
+            has_dimensions=has_verified_dimensions(final_dims),
             description_len=len(description),
         )
 
@@ -979,7 +1286,7 @@ def run_process2_enrich(
             {
                 "id": item_id,
                 "title": m.title,
-                "source_site": m.source_site,
+                "source_site": eff_source_site,
                 "city": norm_city,
                 "distance_km": dist_km,
                 "estimated_delivery_ils": est_delivery,
@@ -987,6 +1294,12 @@ def run_process2_enrich(
                 "fit_score": fit_score,
             }
         )
+        # Periodic cloud persistence checkpoint on large full-site scans
+        if db_path is None and len(approved_items) % 10 == 0:
+            backup_db_to_cloud()
+
+    if progress_cb:
+        progress_cb(total_batch, total_batch, len(approved_items))
 
     # Update search request last_run_at
     with get_conn(db_path) as conn:

@@ -14,20 +14,22 @@ def send_html_email(to_email: str, subject: str, html_body: str) -> dict[str, An
     settings = get_settings()
     smtp_user = settings["SMTP_USER"]
     smtp_pass = settings["SMTP_PASSWORD"]
-    if not to_email or not smtp_user or not smtp_pass:
+    clean_to = str(to_email or "").replace("\r", "").replace("\n", "").strip()
+    clean_subject = str(subject or "").replace("\r", " ").replace("\n", " ").strip()
+    if not clean_to or not smtp_user or not smtp_pass:
         return {"sent": False, "reason": "SMTP_NOT_CONFIGURED"}
 
     msg = MIMEMultipart("alternative")
-    msg["Subject"] = subject
+    msg["Subject"] = clean_subject
     msg["From"] = smtp_user
-    msg["To"] = to_email
+    msg["To"] = clean_to
     msg.attach(MIMEText(html_body, "html", "utf-8"))
 
     try:
         with smtplib.SMTP(settings["SMTP_HOST"], settings["SMTP_PORT"], timeout=15) as server:
             server.starttls()
             server.login(smtp_user, smtp_pass)
-            server.sendmail(smtp_user, [to_email], msg.as_string())
+            server.sendmail(smtp_user, [clean_to], msg.as_string())
         return {"sent": True, "reason": "OK"}
     except Exception as exc:
         return {"sent": False, "reason": f"SMTP_ERROR: {exc}"}

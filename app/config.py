@@ -37,6 +37,8 @@ def get_settings() -> dict:
         "DAILY_IMAGE_ALERT_THRESHOLD_REMAINING": int(os.getenv("DAILY_IMAGE_ALERT_THRESHOLD_REMAINING", "5")),
         "MAKE_WEBHOOK_URL": os.getenv("MAKE_WEBHOOK_URL", "").strip(),
         "WEBHOOK_SHARED_SECRET": os.getenv("WEBHOOK_SHARED_SECRET", "group14-partb-secret").strip(),
+        "REQUIRE_WEBHOOK_SECRET": os.getenv("REQUIRE_WEBHOOK_SECRET", "false").strip().lower() in ("1", "true", "yes"),
+        "ADMIN_TOKEN": os.getenv("ADMIN_TOKEN", "").strip(),
         "SMTP_HOST": os.getenv("SMTP_HOST", "smtp.gmail.com").strip(),
         "SMTP_PORT": int(os.getenv("SMTP_PORT", "587")),
         "SMTP_USER": os.getenv("SMTP_USER", "").strip(),

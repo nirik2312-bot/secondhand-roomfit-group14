@@ -2,13 +2,32 @@ from __future__ import annotations
 
 import base64
 import io
+import ipaddress
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import requests
 from PIL import Image, ImageOps, ImageStat
+
+Image.MAX_IMAGE_PIXELS = 50_000_000
+
+_STAGING_LOCKS_GUARD = threading.Lock()
+_STAGING_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_staging_lock(key: str) -> threading.Lock:
+    with _STAGING_LOCKS_GUARD:
+        lock = _STAGING_LOCKS.get(key)
+        if lock is None:
+            if len(_STAGING_LOCKS) > 500:
+                _STAGING_LOCKS.clear()
+            lock = threading.Lock()
+            _STAGING_LOCKS[key] = lock
+        return lock
 
 from app.cloud_persistence import backup_db_to_cloud, persist_media_file
 from app.config import PROMPTS_DIR, STAGED_DIR, UPLOADS_DIR, get_settings
@@ -18,6 +37,7 @@ from app.db import (
     get_daily_image_usage,
     log_audit,
     record_quota_alert,
+    sha256_text,
 )
 from app.mailer import notify_quota_warning
 
@@ -49,35 +69,65 @@ def validate_generated_image_bytes(image_bytes: bytes) -> tuple[bool, str]:
             if w < 256 or h < 256:
                 return False, f"RESOLUTION_TOO_LOW:{w}x{h}"
             rgb = img.convert("RGB")
-            stat = ImageStat.Stat(rgb)
-            avg_std = sum(stat.stddev) / 3.0
-            if avg_std < 5.0:
-                return False, f"BLANK_OR_SOLID_IMAGE:std={avg_std:.2f}"
+            try:
+                stat = ImageStat.Stat(rgb)
+                avg_std = sum(stat.stddev) / 3.0
+                if avg_std < 5.0:
+                    return False, f"BLANK_OR_SOLID_IMAGE:std={avg_std:.2f}"
+            finally:
+                rgb.close()
         return True, "OK"
     except Exception as exc:
         return False, f"CORRUPT_IMAGE:{exc}"
 
 
 def _read_image_source(image_ref: str) -> bytes:
-    """Loads image bytes from either a local path (/media/uploads/...) or an HTTP URL."""
-    if image_ref.startswith("/media/uploads/"):
-        fname = image_ref.split("/media/uploads/", 1)[1]
-        return (UPLOADS_DIR / fname).read_bytes()
-    p = Path(image_ref)
-    if p.exists() and p.is_file():
-        return p.read_bytes()
-    resp = requests.get(image_ref, timeout=15)
-    resp.raise_for_status()
-    return resp.content
+    """Loads image bytes safely from local uploads/staged dirs (strict containment) or public HTTP URL."""
+    ref = (image_ref or "").strip()
+    if ref.startswith("/media/uploads/"):
+        rel = ref.split("/media/uploads/", 1)[1]
+        root = UPLOADS_DIR.resolve()
+        candidate = (root / rel).resolve()
+        if not candidate.is_relative_to(root) or not candidate.is_file():
+            raise ValueError("INVALID_LOCAL_MEDIA_PATH")
+        return candidate.read_bytes()
+    if ref.startswith("/media/staged/"):
+        rel = ref.split("/media/staged/", 1)[1]
+        root = STAGED_DIR.resolve()
+        candidate = (root / rel).resolve()
+        if not candidate.is_relative_to(root) or not candidate.is_file():
+            raise ValueError("INVALID_LOCAL_STAGED_PATH")
+        return candidate.read_bytes()
+    if ref.startswith(("http://", "https://")):
+        parsed = urlparse(ref)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if not host or host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.endswith((".local", ".internal")):
+            raise ValueError("BLOCKED_INTERNAL_MEDIA_HOST")
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+                raise ValueError("BLOCKED_INTERNAL_MEDIA_HOST")
+        except ValueError as ve:
+            if str(ve) == "BLOCKED_INTERNAL_MEDIA_HOST":
+                raise
+        resp = requests.get(ref, timeout=15)
+        resp.raise_for_status()
+        if len(resp.content) > 15 * 1024 * 1024:
+            raise ValueError("REMOTE_IMAGE_TOO_LARGE")
+        return resp.content
+    raise ValueError("UNSUPPORTED_IMAGE_SOURCE")
 
 
 def _to_jpeg_bytes(raw_bytes: bytes, max_dim: int = 1024) -> bytes:
     with Image.open(io.BytesIO(raw_bytes)) as img:
         rgb = ImageOps.exif_transpose(img).convert("RGB")
-        rgb.thumbnail((max_dim, max_dim))
-        out = io.BytesIO()
-        rgb.save(out, format="JPEG", quality=88)
-        return out.getvalue()
+        try:
+            rgb.thumbnail((max_dim, max_dim))
+            out = io.BytesIO()
+            rgb.save(out, format="JPEG", quality=88)
+            return out.getvalue()
+        finally:
+            rgb.close()
 
 
 def _call_cloudflare_flux_once(
@@ -278,6 +328,7 @@ def _check_and_fire_quota_alert(db_path: Path | None = None) -> dict[str, Any]:
 def run_process3_stage_item(
     item_id: int,
     *,
+    placement_hint: str = "",
     db_path: Path | None = None,
     staged_dir: Path | None = None,
     sleep_fn=time.sleep,
@@ -311,43 +362,115 @@ def run_process3_stage_item(
             raise ValueError(f"Catalog item {item_id} not found")
         item = dict(row)
 
-    cache_filename = f"staged_{item_id}_{item['room_image_hash']}.png"
+    clean_hint = " ".join(str(placement_hint or "").split())[:140]
+    hint_suffix = f"_{sha256_text(clean_hint)[:6]}" if clean_hint else ""
+    cache_filename = f"staged_{item_id}_{item['room_image_hash']}{hint_suffix}.png"
     cache_path = out_dir / cache_filename
     public_url = f"/media/staged/{cache_filename}"
+    lock_key = f"{db_path or 'default'}:{cache_filename}"
 
-    # STEP 1: DETERMINISTIC CACHE CHECK (Idempotency - local disk OR persisted Supabase URL)
-    saved_staged = (item.get("staged_image_path") or "").strip()
-    cloud_cache_hit = saved_staged.startswith("http") and cache_filename in saved_staged
-    local_cache_hit = cache_path.exists() and cache_path.stat().st_size >= 4_000
-    if local_cache_hit or cloud_cache_hit:
-        resolved_cache_url = saved_staged if cloud_cache_hit else public_url
-        duration_ms = int((time.perf_counter() - t0) * 1000)
-        log_audit(
+    # Single-flight lock prevents duplicate concurrent FLUX.2 calls & double quota burn on double-click
+    with _get_staging_lock(lock_key):
+        # Re-read staged_image_path inside lock in case a concurrent caller just finished caching it
+        with get_conn(db_path) as conn:
+            fresh_staged = conn.execute(
+                "SELECT staged_image_path FROM catalog_items WHERE id = ?",
+                (item_id,),
+            ).fetchone()
+        saved_staged = ((fresh_staged["staged_image_path"] if fresh_staged else item.get("staged_image_path")) or "").strip()
+
+        # STEP 1: DETERMINISTIC CACHE CHECK (Idempotency - local disk OR persisted Supabase URL)
+        cloud_cache_hit = saved_staged.startswith("http") and cache_filename in saved_staged
+        local_cache_hit = cache_path.exists() and cache_path.stat().st_size >= 4_000
+        if local_cache_hit or cloud_cache_hit:
+            resolved_cache_url = saved_staged if cloud_cache_hit else public_url
+            duration_ms = int((time.perf_counter() - t0) * 1000)
+            log_audit(
+                run_id=run_id,
+                search_id=item["search_id"],
+                process_name="Process3_RoomStaging",
+                trigger_source="ui_button_click",
+                status="SUCCESS",
+                provider_used="cache",
+                cache_hit=True,
+                retries_used=0,
+                items_in=1,
+                items_approved=1,
+                duration_ms=duration_ms,
+                details=f"item_id={item_id}, file={cache_filename}",
+                db_path=db_path,
+            )
+            return {
+                "ok": True,
+                "run_id": run_id,
+                "item_id": item_id,
+                "staged_image_url": resolved_cache_url,
+                "cache_hit": True,
+                "provider_used": "cache",
+                "retries_used": 0,
+                "duration_ms": duration_ms,
+                "quota": get_quota_status(db_path=db_path),
+            }
+
+        # STEP 1B: STRICT DAILY 0-COST QUOTA EXHAUSTION GUARD (after cache hit so cached items always serve at 0 cost!)
+        quota_before = get_quota_status(db_path=db_path)
+        settings = get_settings()
+        primary_cost = max(1, int(settings["NEURONS_PER_PRIMARY_IMAGE"]))
+        fallback_cost = max(1, int(settings["NEURONS_PER_FALLBACK_IMAGE"]))
+        if quota_before["neurons_remaining"] < primary_cost:
+            quota_after_alert = _check_and_fire_quota_alert(db_path=db_path)
+            log_audit(
+                run_id=run_id,
+                search_id=item["search_id"],
+                process_name="Process3_RoomStaging",
+                trigger_source="ui_button_click",
+                status="QUOTA_EXHAUSTED",
+                provider_used="quota_guard",
+                duration_ms=int((time.perf_counter() - t0) * 1000),
+                details=f"neurons_remaining={quota_before['neurons_remaining']} < {primary_cost}",
+                db_path=db_path,
+            )
+            return {
+                "ok": False,
+                "error": "מכסת ההדמיות היומית הסתיימה להיום – היא מתחדשת אוטומטית ב-02:00 בלילה. הדמיות שכבר נוצרו ממשיכות להיטען כרגיל.",
+                "error_code": "DAILY_QUOTA_EXHAUSTED",
+                "quota": quota_after_alert,
+            }
+
+        return _run_process3_uncached_locked(
+            item_id=item_id,
+            item=item,
             run_id=run_id,
-            search_id=item["search_id"],
-            process_name="Process3_RoomStaging",
-            trigger_source="ui_button_click",
-            status="SUCCESS",
-            provider_used="cache",
-            cache_hit=True,
-            retries_used=0,
-            items_in=1,
-            items_approved=1,
-            duration_ms=duration_ms,
-            details=f"item_id={item_id}, file={cache_filename}",
+            t0=t0,
+            out_dir=out_dir,
+            cache_filename=cache_filename,
+            cache_path=cache_path,
             db_path=db_path,
+            sleep_fn=sleep_fn,
+            settings=settings,
+            quota_before=quota_before,
+            fallback_cost=fallback_cost,
+            placement_hint=clean_hint,
         )
-        return {
-            "ok": True,
-            "run_id": run_id,
-            "item_id": item_id,
-            "staged_image_url": resolved_cache_url,
-            "cache_hit": True,
-            "provider_used": "cache",
-            "retries_used": 0,
-            "duration_ms": duration_ms,
-            "quota": get_quota_status(db_path=db_path),
-        }
+
+
+def _run_process3_uncached_locked(
+    *,
+    item_id: int,
+    item: dict[str, Any],
+    run_id: str,
+    t0: float,
+    out_dir: Path,
+    cache_filename: str,
+    cache_path: Path,
+    db_path: Path | None,
+    sleep_fn,
+    settings: dict[str, Any],
+    quota_before: dict[str, Any],
+    fallback_cost: int,
+    placement_hint: str = "",
+) -> dict[str, Any]:
+    """Executes uncached Process 3 staging while holding the per-item single-flight lock."""
 
     # Load room + furniture images
     try:
@@ -381,10 +504,39 @@ def run_process3_stage_item(
             "quota": get_quota_status(db_path=db_path),
         }
 
+    dims_txt = (item.get("dimensions_text") or "").strip()
+    size_cls = (item.get("size_class") or "בינוני").strip()
+    is_est_dims = bool(dims_txt) and ("הערכה" in dims_txt or dims_txt.startswith("~"))
+    if dims_txt and not is_est_dims:
+        scale_guidance = (
+            f'REAL-WORLD SCALE REFERENCE: The exact physical dimensions of this {item["furniture_type"]} are "{dims_txt}" '
+            f'(size class: {size_cls}). Render it strictly at these true-to-life centimeter proportions relative to the room in input_image_0 '
+            "(use architectural anchors: standard ceiling height ~265 cm, interior doors ~200x80 cm, standard sofa height ~80 cm, standard floor tiles ~30-60 cm) "
+            "so the item looks accurately sized in the room — neither oversized nor miniature."
+        )
+    elif dims_txt and is_est_dims:
+        scale_guidance = (
+            f'REAL-WORLD SCALE REFERENCE (approximate visual estimate): Estimated dimensions of this {item["furniture_type"]} are "{dims_txt}" '
+            f'(size class: {size_cls}). Render it at these realistic human-scale centimeter proportions relative to the room walls, ceiling (~265 cm), '
+            "doors (~200x80 cm), floor tiles (~30-60 cm), and existing furniture in input_image_0 — neither oversized nor miniature."
+        )
+    else:
+        scale_guidance = (
+            f'REAL-WORLD SCALE REFERENCE: Size class is "{size_cls}". '
+            f'Match realistic real-world proportions for a {size_cls} {item["furniture_type"]} relative to the room walls, ceiling (~265 cm), doors (~200 cm), and existing furniture in input_image_0.'
+        )
+
+    if placement_hint:
+        scale_guidance += (
+            f'\nUSER PLACEMENT PREFERENCE: "{placement_hint}" — place the item according to this user preference '
+            "inside input_image_0 while strictly keeping the rest of the room architecture and lighting untouched."
+        )
+
     prompt = load_prompt_template().format(
         item_title=item["title"],
         furniture_type=item["furniture_type"],
-        item_description=(item["description"] or item["short_summary_he"] or "")[:250],
+        item_description=(item.get("short_summary_he") or item.get("description") or "")[:260],
+        scale_guidance=scale_guidance,
     )
 
     settings = get_settings()
@@ -420,23 +572,28 @@ def run_process3_stage_item(
     else:
         errors.append("NO_CLOUDFLARE_CREDENTIALS")
 
-    # STEP 3: FALLBACK PROVIDER (Cloudflare FLUX.2 Klein 9B, or optional Gemini Image if explicitly enabled)
+    # STEP 3: FALLBACK PROVIDER (Cloudflare FLUX.2 Klein 9B, only if remaining daily Neurons cover fallback_cost)
     if generated_bytes is None and cf_ready:
         fb_model = settings["CLOUDFLARE_FALLBACK_MODEL"]
         if fb_model and fb_model != settings["CLOUDFLARE_IMAGE_MODEL"]:
-            fb_bytes, _, fb_err = _call_cloudflare_flux_once(
-                account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
-                api_token=settings["CLOUDFLARE_API_TOKEN"],
-                model=fb_model,
-                prompt=prompt,
-                room_jpeg=room_jpeg,
-                item_jpeg=item_jpeg,
-            )
-            if fb_bytes is not None:
-                generated_bytes = fb_bytes
-                provider_used = "cloudflare_flux2_fallback"
+            if quota_before["neurons_remaining"] < fallback_cost:
+                errors.append(
+                    f"cf_fallback_skipped_quota:remaining={quota_before['neurons_remaining']}<{fallback_cost}"
+                )
             else:
-                errors.append(f"cf_fallback:{fb_err}")
+                fb_bytes, _, fb_err = _call_cloudflare_flux_once(
+                    account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
+                    api_token=settings["CLOUDFLARE_API_TOKEN"],
+                    model=fb_model,
+                    prompt=prompt,
+                    room_jpeg=room_jpeg,
+                    item_jpeg=item_jpeg,
+                )
+                if fb_bytes is not None:
+                    generated_bytes = fb_bytes
+                    provider_used = "cloudflare_flux2_fallback"
+                else:
+                    errors.append(f"cf_fallback:{fb_err}")
 
     if generated_bytes is None and settings["ENABLE_GEMINI_IMAGE"] and settings["GEMINI_API_KEY"]:
         gem_bytes, _, gem_err = _call_gemini_image_once(
@@ -527,7 +684,11 @@ def run_process3_stage_item(
     # Normalize & save atomically to deterministic cache path (prevents partial/corrupt files under concurrency)
     tmp_path = out_dir / f".tmp_{uuid.uuid4().hex[:8]}_{cache_filename}"
     with Image.open(io.BytesIO(generated_bytes)) as img:
-        img.convert("RGB").save(tmp_path, format="PNG", optimize=True)
+        rgb_out = img.convert("RGB")
+        try:
+            rgb_out.save(tmp_path, format="PNG", optimize=True)
+        finally:
+            rgb_out.close()
     tmp_path.replace(cache_path)
 
     final_public_url = persist_media_file(cache_path, "staged", "image/png")

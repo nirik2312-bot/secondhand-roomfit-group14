@@ -16,7 +16,23 @@ except Exception:
     _ISRAEL_TZ = timezone(timedelta(hours=2))
 
 from app.cloud_persistence import backup_db_to_cloud, restore_db_from_cloud
-from app.config import DB_PATH
+from app.config import DB_PATH, get_settings
+
+
+def _redact_secrets(text: str) -> str:
+    """Prevents API keys, tokens, or SMTP passwords from ever leaking into audit/quarantine logs."""
+    out = str(text or "")
+    if not out:
+        return ""
+    try:
+        settings = get_settings()
+        for k in ("GEMINI_API_KEY", "CLOUDFLARE_API_TOKEN", "SUPABASE_KEY", "SMTP_PASSWORD", "ADMIN_TOKEN"):
+            val = (settings.get(k) or "").strip()
+            if val and len(val) >= 6 and val in out:
+                out = out.replace(val, "[REDACTED]")
+    except Exception:
+        pass
+    return out
 
 
 def utc_now_iso() -> str:
@@ -173,6 +189,12 @@ def init_db(db_path: Path | None = None) -> None:
         search_cols = {r["name"] for r in conn.execute("PRAGMA table_info(search_requests)").fetchall()}
         if "client_id" not in search_cols:
             conn.execute("ALTER TABLE search_requests ADD COLUMN client_id TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audit_proc_status ON pipeline_audit_log(process_name, status, created_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_catalog_search ON catalog_items(search_id)"
+        )
 
 
 def log_audit(
@@ -215,7 +237,7 @@ def log_audit(
                 items_approved,
                 items_quarantined,
                 duration_ms,
-                details,
+                _redact_secrets(details),
                 utc_now_iso(),
             ),
         )
@@ -252,8 +274,8 @@ def add_quarantine(
                 source_site,
                 listing_url,
                 title,
-                rejection_reason,
-                payload_str[:2000],
+                _redact_secrets(rejection_reason),
+                _redact_secrets(payload_str)[:2000],
                 utc_now_iso(),
             ),
         )
@@ -333,17 +355,11 @@ def record_quota_alert(
     email_sent: bool,
     db_path: Path | None = None,
 ) -> bool:
-    """Records one-time monthly quota warning. Returns True if newly inserted."""
+    """Atomically records one-time daily quota warning. Returns True if newly inserted."""
     with get_conn(db_path) as conn:
-        existing = conn.execute(
-            "SELECT id FROM quota_alerts WHERE year_month = ?",
-            (year_month,),
-        ).fetchone()
-        if existing:
-            return False
-        conn.execute(
+        cur = conn.execute(
             """
-            INSERT INTO quota_alerts (
+            INSERT OR IGNORE INTO quota_alerts (
                 year_month, used_count, remaining_count, limit_count, email_sent, alerted_at
             ) VALUES (?, ?, ?, ?, ?, ?)
             """,
@@ -356,4 +372,4 @@ def record_quota_alert(
                 utc_now_iso(),
             ),
         )
-        return True
+        return cur.rowcount > 0
