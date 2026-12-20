@@ -878,3 +878,291 @@ def test_user_session_privacy_isolation(isolated_env):
     assert client.post(f"/api/searches/{sid_a}/close", headers={"X-Client-Id": "user-bob"}).status_code == 404
     # Alice CAN close her own search (200)!
     assert client.post(f"/api/searches/{sid_a}/close", headers={"X-Client-Id": "user-alice"}).status_code == 200
+
+
+def test_security_ssrf_redirect_path_traversal_and_domain_allowlist(isolated_env):
+    import threading
+    from unittest.mock import MagicMock
+
+    client = TestClient(main.app)
+
+    # 1. Domain allowlist blocks spoofed subdomains, userinfo @ tricks, backslashes & non-HTTP schemes
+    assert process2_enricher.is_allowed_listing_url("https://www.agora.co.il/toGet.asp?dealId=1") is True
+    assert process2_enricher.is_allowed_listing_url("https://lemesira.co.il/listings/sofa-1") is True
+    assert process2_enricher.is_allowed_listing_url("https://agora.co.il.evil.com/x") is False
+    assert process2_enricher.is_allowed_listing_url("https://evil.agora.co.il/x") is False
+    assert process2_enricher.is_allowed_listing_url("https://user:pass@agora.co.il/x") is False
+    assert process2_enricher.is_allowed_listing_url("https://evil.com\\@agora.co.il/x") is False
+    assert process2_enricher.is_allowed_listing_url("ftp://agora.co.il/x") is False
+
+    # 2. Canonical URL strips tracking query params & fragments while keeping real IDs
+    c1 = process2_enricher.canonicalize_listing_url(
+        "http://WWW.AGORA.CO.IL/toGet.asp?dealId=12345&utm_source=fb&fbclid=abc#top"
+    )
+    c2 = process2_enricher.canonicalize_listing_url("https://www.agora.co.il/toGet.asp?dealId=12345")
+    assert c1 == c2, (c1, c2)
+
+    # 3. Path traversal & private/metadata IP SSRF blocked in Process 2 & Process 3 media loaders
+    with pytest.raises(ValueError):
+        process3_stager._read_image_source("/media/uploads/../../.env")
+    with pytest.raises(ValueError):
+        process3_stager._read_image_source(str(isolated_env["db"]))
+    with pytest.raises(ValueError):
+        process3_stager._read_image_source("http://169.254.169.254/latest/meta-data/")
+    with pytest.raises(ValueError):
+        process3_stager._read_image_source("http://10.0.0.1/secret.jpg")
+    assert process2_enricher._load_small_jpeg_b64("/media/uploads/../../.env") is None
+    assert process2_enricher._load_small_jpeg_b64(str(isolated_env["db"])) is None
+    assert process2_enricher._load_small_jpeg_b64("http://169.254.169.254/latest/meta-data/") is None
+    ok_priv, reason_priv, _ = process2_enricher.verify_image_url_reachable("http://169.254.169.254/latest/meta-data/")
+    assert ok_priv is False and reason_priv == "INTERNAL_IMAGE_HOST_BLOCKED"
+
+    # 4. Hop-by-hop SSRF redirect guard blocks 302 -> metadata IP BEFORE connecting to internal IP!
+    urls_called: list[str] = []
+
+    def fake_get(url, **kwargs):
+        urls_called.append(url)
+        assert kwargs.get("allow_redirects") is False
+        r = MagicMock(status_code=302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+        return r
+
+    with (
+        patch.object(main.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]),
+        patch.object(main.requests, "get", side_effect=fake_get),
+    ):
+        resp = client.post("/api/fetch-image-url", json={"url": "https://public.example/redirect-img"})
+    assert resp.status_code == 400
+    assert len(urls_called) == 1  # Never connected to 169.254.169.254!
+
+
+def test_process3_single_flight_concurrency_and_quota_exhaustion_guard(isolated_env, monkeypatch):
+    import threading
+    import time
+
+    sid = _seed_search(isolated_env["uploads"], isolated_env["db"])
+    prod_img = isolated_env["uploads"] / "prod_conc.png"
+    prod_img.write_bytes(_make_sample_image())
+
+    item_ids = []
+    for k in (1, 2):
+        with db.get_conn(isolated_env["db"]) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO catalog_items (
+                    search_id, source_site, title, city, listing_url, url_hash,
+                    image_url, description, item_condition, size_class,
+                    distance_km, estimated_delivery_ils, total_cost_ils, fit_score, created_at
+                ) VALUES (?, 'אגורה', ?, 'באר שבע', ?, ?,
+                          '/media/uploads/prod_conc.png', 'ספה', 'טוב', 'גדול',
+                          0.0, 250, 250, 90, ?)
+                """,
+                (sid, f"ספה {k}", f"https://www.agora.co.il/toGet.asp?dealId=810{k}", f"hc{k}", db.utc_now_iso()),
+            )
+            item_ids.append(int(cur.lastrowid))
+
+    # 1. Single-flight concurrency test: 2 simultaneous threads -> ONLY 1 FLUX.2 call, 2nd gets 0-cost Cache Hit!
+    good_png = _make_sample_image((40, 140, 200), (230, 170, 50), size=(512, 384))
+    cf_calls = 0
+
+    def slow_flux(**kw):
+        nonlocal cf_calls
+        cf_calls += 1
+        time.sleep(0.15)
+        return good_png, 200, "OK"
+
+    results: list[dict] = []
+
+    def worker():
+        res = process3_stager.run_process3_stage_item(
+            item_ids[0],
+            db_path=isolated_env["db"],
+            staged_dir=isolated_env["staged"],
+        )
+        results.append(res)
+
+    with patch.object(process3_stager, "_call_cloudflare_flux_once", side_effect=slow_flux):
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+
+    assert cf_calls == 1, f"Expected single-flight 1 call, got {cf_calls}"
+    assert len(results) == 2 and all(r["ok"] for r in results)
+    assert sorted([r["cache_hit"] for r in results]) == [False, True]
+
+    # 2. Daily quota exhaustion guard: when neurons_remaining < primary_cost, uncached item is blocked (0 API calls)
+    #    while already-cached item_ids[0] STILL serves at 0 cost!
+    monkeypatch.setenv("DAILY_NEURONS_LIMIT", "89")  # 1 primary image already used above -> 0 Neurons left!
+    monkeypatch.setenv("NEURONS_PER_PRIMARY_IMAGE", "89")
+
+    with (
+        patch.object(process3_stager, "_call_cloudflare_flux_once") as m_cf,
+        patch.object(process3_stager, "notify_quota_warning", return_value={"sent": False, "reason": "SKIP"}),
+    ):
+        cached_ok = process3_stager.run_process3_stage_item(
+            item_ids[0], db_path=isolated_env["db"], staged_dir=isolated_env["staged"]
+        )
+        blocked_uncached = process3_stager.run_process3_stage_item(
+            item_ids[1], db_path=isolated_env["db"], staged_dir=isolated_env["staged"]
+        )
+
+    assert m_cf.call_count == 0
+    assert cached_ok["ok"] is True and cached_ok["cache_hit"] is True
+    assert blocked_uncached["ok"] is False and blocked_uncached["error_code"] == "DAILY_QUOTA_EXHAUSTED"
+
+    # 3. Fallback 9b budget protection: 400 Neurons left covers 89-Neuron 4b attempts, MUST skip 1550-Neuron 9b!
+    monkeypatch.setenv("DAILY_NEURONS_LIMIT", "489")  # 89 used -> 400 remaining (< 1550)
+    monkeypatch.setenv("NEURONS_PER_FALLBACK_IMAGE", "1550")
+    models_called: list[str] = []
+
+    def fail_4b(**kw):
+        models_called.append(kw["model"])
+        return None, 503, "CF_HTTP_503"
+
+    with patch.object(process3_stager, "_call_cloudflare_flux_once", side_effect=fail_4b):
+        fb_skip = process3_stager.run_process3_stage_item(
+            item_ids[1], db_path=isolated_env["db"], staged_dir=isolated_env["staged"], sleep_fn=lambda _: None
+        )
+    assert fb_skip["ok"] is False
+    assert all("9b" not in m for m in models_called), f"9b fallback should have been skipped: {models_called}"
+
+
+def test_city_normalization_admin_guards_redaction_and_dims(isolated_env, monkeypatch):
+    from app.cities import normalize_city
+    from app.process2_enricher import has_verified_dimensions, sanitize_estimated_dimensions
+
+    # 1. City normalization: blocks ambiguous prefixes, accepts real cities & abbreviations
+    assert normalize_city("קריית") is None
+    assert normalize_city("יהודה") is None
+    assert normalize_city("אלעד") == "אלעד"
+    assert normalize_city('ת"א') == "תל אביב-יפו"
+    assert normalize_city('ראשל"צ') == "ראשון לציון"
+    assert normalize_city('ב"ש') == "באר שבע"
+
+    # 2. Visual dimension sanitizer & verified separation
+    est = sanitize_estimated_dimensions("1.8x0.85x0.8 מ'", "ספה")
+    assert est == '~180×85×80 ס"מ (הערכה חזותית)'
+    assert has_verified_dimensions(est) is False
+    assert has_verified_dimensions('רוחב 143 · עומק 41 ס"מ') is True
+    assert sanitize_estimated_dimensions("רוחב 950 · גובה 200", "ספה") == ""
+
+    # 3. Secret redaction in audit log
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSySuperSecretKey12345")
+    db.log_audit(
+        run_id="SEC-1",
+        process_name="ServerGuard",
+        trigger_source="test",
+        status="ERROR",
+        details="Failed URL https://api.example/?key=AIzaSySuperSecretKey12345",
+        db_path=isolated_env["db"],
+    )
+    with db.get_conn(isolated_env["db"]) as conn:
+        row = conn.execute("SELECT details FROM pipeline_audit_log WHERE run_id = 'SEC-1'").fetchone()
+    assert "AIzaSySuperSecretKey12345" not in row["details"]
+    assert "[REDACTED]" in row["details"]
+
+    # 4. /api/logs limit validation (blocks negative SQLite LIMIT -1) & optional ADMIN_TOKEN auth
+    client = TestClient(main.app)
+    assert client.get("/api/logs?limit=-1").status_code == 422
+    assert client.get("/api/quarantine?limit=0").status_code == 422
+
+    monkeypatch.setenv("ADMIN_TOKEN", "top-secret-admin")
+    assert client.get("/api/logs").status_code == 401
+    assert client.get("/api/logs", headers={"X-Admin-Token": "wrong"}).status_code == 401
+    assert client.get("/api/logs", headers={"X-Admin-Token": "top-secret-admin"}).status_code == 200
+
+
+def test_head_health_custom_placement_hint_and_parallel_prefetch(isolated_env):
+    client = TestClient(main.app)
+
+    # 1. HEAD /api/health returns 200 (required for UptimeRobot / cron-job keep-alive pings!)
+    assert client.head("/api/health").status_code == 200
+    assert client.get("/api/health").status_code == 200
+
+    # 2. Custom placement_hint injects preference into prompt, gets distinct deterministic cache key,
+    #    and hits 0-cost Cache on repeat without overwriting default cache!
+    sid = _seed_search(isolated_env["uploads"], isolated_env["db"])
+    prod_img = isolated_env["uploads"] / "prod_hint.png"
+    prod_img.write_bytes(_make_sample_image())
+
+    with db.get_conn(isolated_env["db"]) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO catalog_items (
+                search_id, source_site, title, city, listing_url, url_hash,
+                image_url, description, item_condition, size_class,
+                distance_km, estimated_delivery_ils, total_cost_ils, fit_score, created_at
+            ) VALUES (?, 'למסירה', 'כורסת עץ', 'באר שבע',
+                      'https://lemesira.co.il/listings/chair-hint-1', 'hhint1',
+                      '/media/uploads/prod_hint.png', 'כורסה יפה', 'כמו חדש', 'בינוני',
+                      0.0, 120, 120, 95, ?)
+            """,
+            (sid, db.utc_now_iso()),
+        )
+        item_id = int(cur.lastrowid)
+
+    good_png = _make_sample_image((30, 120, 180), (220, 160, 70), size=(512, 384))
+    prompts_seen: list[str] = []
+
+    def cap_flux(**kw):
+        prompts_seen.append(kw["prompt"])
+        return good_png, 200, "OK"
+
+    with patch.object(process3_stager, "_call_cloudflare_flux_once", side_effect=cap_flux):
+        r_def = process3_stager.run_process3_stage_item(
+            item_id, db_path=isolated_env["db"], staged_dir=isolated_env["staged"]
+        )
+        r_hint1 = process3_stager.run_process3_stage_item(
+            item_id,
+            placement_hint="ליד החלון השמאלי",
+            db_path=isolated_env["db"],
+            staged_dir=isolated_env["staged"],
+        )
+        r_hint2 = process3_stager.run_process3_stage_item(
+            item_id,
+            placement_hint="ליד החלון השמאלי",
+            db_path=isolated_env["db"],
+            staged_dir=isolated_env["staged"],
+        )
+
+    assert r_def["ok"] is True and r_def["cache_hit"] is False
+    assert r_hint1["ok"] is True and r_hint1["cache_hit"] is False
+    assert r_hint2["ok"] is True and r_hint2["cache_hit"] is True
+    assert r_hint1["staged_image_url"] != r_def["staged_image_url"]
+    assert r_hint2["staged_image_url"] == r_hint1["staged_image_url"]
+    assert len(prompts_seen) == 2
+    assert "USER PLACEMENT PREFERENCE" not in prompts_seen[0]
+    assert "ליד החלון השמאלי" in prompts_seen[1]
+
+    # 3. Parallel prefetch in Process 2: mocked network fetch runs cleanly across 2 items with 0 crashes!
+    prefetch_calls: list[str] = []
+
+    def fake_page(u, timeout=8):
+        prefetch_calls.append(u)
+        return {"ok": True, "image_url": "/media/uploads/prod_hint.png", "extra_image_urls": [], "description": "תיאור מלא", "page_city": "באר שבע"}
+
+    with (
+        patch.object(process2_enricher, "fetch_listing_page_details", side_effect=fake_page),
+        patch.object(
+            process2_enricher,
+            "extract_attributes_with_gemini",
+            return_value=({"item_condition": "כמו חדש", "size_class": "בינוני", "floor_no_elevator": False}, "gemini_text"),
+        ),
+    ):
+        pf_res = process2_enricher.run_process2_enrich(
+            process2_enricher.RawMatchesWebhookPayload(
+                search_id=sid,
+                matches=[
+                    process2_enricher.RawMatchInput(source_site="למסירה", title="כורסה 1", raw_city="באר שבע", listing_url="https://lemesira.co.il/listings/pf-1"),
+                    process2_enricher.RawMatchInput(source_site="למסירה", title="כורסה 2", raw_city="באר שבע", listing_url="https://lemesira.co.il/listings/pf-2"),
+                ],
+            ),
+            db_path=isolated_env["db"],
+            skip_network_fetch=False,
+        )
+    assert pf_res["items_approved"] == 2
+    assert len(prefetch_calls) == 2  # Each URL fetched ONCE (via parallel prefetch), never duplicated!
+
+
