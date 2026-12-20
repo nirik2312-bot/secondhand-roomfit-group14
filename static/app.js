@@ -8,8 +8,76 @@ const state = {
   isSwitching: false,
   pendingMakeSearchId: null,
   makePollTimer: null,
+  pendingLocalSearchId: null,
+  localPollTimer: null,
   stagingInFlight: new Set(),
   dailyInFlight: new Set(),
+  cachePinged: new Set(),
+  deferredCatalogRefresh: false,
+  quickFilter: "all",
+  favorites: new Set(),
+};
+
+const FAVORITES_STORAGE_KEY = "roomfit_favorites_v1";
+
+function loadFavoritesFromStorage() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(FAVORITES_STORAGE_KEY) || "[]");
+    if (Array.isArray(raw)) state.favorites = new Set(raw.map((x) => Number(x)).filter(Boolean));
+  } catch {
+    state.favorites = new Set();
+  }
+}
+
+function saveFavoritesToStorage() {
+  try {
+    localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(Array.from(state.favorites)));
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+function updateFavoritesCounter() {
+  const el = $("favCountNum");
+  if (!el) return;
+  const visibleFavs = state.catalog.filter((it) => state.favorites.has(Number(it.id))).length;
+  el.textContent = visibleFavs;
+}
+
+window.toggleFavorite = function (event, itemId) {
+  if (event) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+  const idNum = Number(itemId);
+  if (state.favorites.has(idNum)) {
+    state.favorites.delete(idNum);
+  } else {
+    state.favorites.add(idNum);
+    showToast("נשמר למועדפים!", "ok");
+  }
+  saveFavoritesToStorage();
+  updateFavoritesCounter();
+  if (state.quickFilter === "favorites") {
+    renderCatalogGrid();
+    return;
+  }
+  const btn = $(`favBtn-${idNum}`);
+  if (btn) {
+    const isFav = state.favorites.has(idNum);
+    btn.classList.toggle("is-fav", isFav);
+    btn.setAttribute("aria-pressed", isFav ? "true" : "false");
+    const svg = btn.querySelector("svg");
+    if (svg) svg.setAttribute("fill", isFav ? "currentColor" : "none");
+  }
+};
+
+window.setQuickFilter = function (filterKey) {
+  state.quickFilter = filterKey || "all";
+  document.querySelectorAll(".qfilter-pill").forEach((b) => {
+    b.classList.toggle("active", b.dataset.qfilter === state.quickFilter);
+  });
+  renderCatalogGrid();
 };
 
 const $ = (id) => document.getElementById(id);
@@ -39,6 +107,81 @@ function apiFetch(url, options = {}) {
   const headers = new Headers(options.headers || {});
   headers.set("X-Client-Id", getClientId());
   return fetch(url, { ...options, headers });
+}
+
+function friendlyErrorMessage(err, fallback = "אירעה שגיאה זמנית – נסו שוב בעוד כמה שניות.") {
+  const raw = String(err?.message || err || "").trim();
+  if (!raw) return fallback;
+  if (/load failed|failed to fetch|networkerror|network request failed|abort|offline|timeout/i.test(raw)) {
+    return "החיבור לשרת נקטע זמנית – בדקו את האינטרנט ונסו שוב בעוד כמה שניות.";
+  }
+  return raw;
+}
+
+async function compressImageForUpload(file, maxSide = 1600, quality = 0.85) {
+  if (!file || !file.type || !file.type.startsWith("image/") || file.size <= 900 * 1024) {
+    return file;
+  }
+  if (file.type.toLowerCase().includes("svg") || file.type.toLowerCase().includes("gif")) {
+    return file;
+  }
+  try {
+    let source = null;
+    let width = 0;
+    let height = 0;
+    let cleanup = null;
+
+    if (typeof createImageBitmap === "function") {
+      try {
+        const bmp = await createImageBitmap(file);
+        source = bmp;
+        width = bmp.width;
+        height = bmp.height;
+        cleanup = () => bmp.close();
+      } catch {
+        source = null;
+      }
+    }
+
+    if (!source) {
+      const objUrl = URL.createObjectURL(file);
+      cleanup = () => URL.revokeObjectURL(objUrl);
+      source = await new Promise((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = reject;
+        img.src = objUrl;
+      });
+      width = source.naturalWidth || source.width;
+      height = source.naturalHeight || source.height;
+    }
+
+    if (!width || !height) {
+      if (cleanup) cleanup();
+      return file;
+    }
+
+    const scale = Math.min(1, maxSide / Math.max(width, height));
+    const targetW = Math.max(1, Math.round(width * scale));
+    const targetH = Math.max(1, Math.round(height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      if (cleanup) cleanup();
+      return file;
+    }
+    ctx.drawImage(source, 0, 0, targetW, targetH);
+    if (cleanup) cleanup();
+
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+    if (!blob || blob.size >= file.size) return file;
+    const baseName = (file.name || "photo").replace(/\.[^.]+$/, "");
+    return new File([blob], `${baseName}.jpg`, { type: "image/jpeg" });
+  } catch {
+    return file;
+  }
 }
 
 async function safeJson(res) {
@@ -109,6 +252,10 @@ window.handleImgError = handleImgError;
 function showToast(message, type = "ok") {
   const stack = $("toastStack");
   if (!stack) return;
+  // Prevent stacking duplicate identical toasts on repeated clicks
+  Array.from(stack.children).forEach((existing) => {
+    if (existing.textContent === message) existing.remove();
+  });
   const el = document.createElement("div");
   el.className = `toast ${type === "error" ? "toast-error" : "toast-ok"}`;
   el.textContent = message;
@@ -414,7 +561,9 @@ function setupImagePreview(inputId, wrapId, zoneId) {
 
   function setInputFile(file) {
     if (!file) return;
-    if (!file.type || !file.type.startsWith("image/")) {
+    const hasImgMime = Boolean(file.type && file.type.startsWith("image/"));
+    const hasImgExt = /\.(jpe?g|png|webp|heic|heif)$/i.test(file.name || "");
+    if (!hasImgMime && !hasImgExt) {
       showToast("ניתן להעלות קובץ תמונה בלבד (JPG, PNG או WebP).", "error");
       return;
     }
@@ -644,10 +793,14 @@ window.openSearchCatalog = function (searchId) {
 };
 
 window.closeSearchWatch = async function (searchId) {
-  await apiFetch(`/api/searches/${searchId}/close`, { method: "POST" });
-  showToast(`המעקב היומי עבור בקשה #${searchId} נעצר.`);
-  await loadSearches();
-  if (state.activeTab === "audit") await loadAuditAndQuarantine();
+  try {
+    await apiFetch(`/api/searches/${searchId}/close`, { method: "POST" });
+    showToast(`המעקב היומי עבור בקשה #${searchId} נעצר.`);
+    await loadSearches();
+    if (state.activeTab === "audit") await loadAuditAndQuarantine();
+  } catch (err) {
+    showToast(friendlyErrorMessage(err, "לא הצלחנו לעצור את המעקב כרגע – נסו שוב."), "error");
+  }
 };
 
 window.runDailyNow = async function (searchId) {
@@ -674,7 +827,7 @@ window.runDailyNow = async function (searchId) {
     await loadSearches();
     await loadCatalog();
   } catch (err) {
-    showToast(err.message || "לא הצלחנו לבדוק כרגע – נסו שוב.", "error");
+    showToast(friendlyErrorMessage(err, "לא הצלחנו לבדוק כרגע – נסו שוב."), "error");
   } finally {
     state.dailyInFlight.delete(searchId);
     if (btn) {
@@ -699,18 +852,47 @@ async function loadCatalog() {
   const res = await apiFetch(`/api/catalog?${params.toString()}`);
   const items = await safeJson(res);
   state.catalog = items;
+  updateFavoritesCounter();
+  renderCatalogGrid();
+}
+
+function renderCatalogGrid() {
+  const sid = $("filterSearchId").value;
+  const maxDist = $("filterMaxDistance").value;
+  let items = state.catalog || [];
+
+  if (state.quickFilter === "favorites") {
+    items = items.filter((it) => state.favorites.has(Number(it.id)));
+  } else if (state.quickFilter === "like_new") {
+    items = items.filter((it) => (it.item_condition || "").trim() === "כמו חדש");
+  } else if (state.quickFilter === "verified_dims") {
+    items = items.filter((it) => {
+      const d = String(it.dimensions_text || "").trim();
+      return Boolean(d) && !d.includes("הערכה") && !d.startsWith("~");
+    });
+  }
+
   $("catalogCountBadge").textContent = items.length;
   moveTabIndicator();
 
   const grid = $("catalogGrid");
   if (!items.length) {
+    if (state.catalog.length > 0 && state.quickFilter !== "all") {
+      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">
+        <strong>אין כרגע פריטים התואמים לסינון המהיר שנבחר.</strong>
+        <div style="margin-top:16px;"><button class="btn btn-soft btn-sm" onclick="setQuickFilter('all')">הצג את כל ${state.catalog.length} הפריטים</button></div>
+      </div>`;
+      return;
+    }
     const isWaitingForMake =
       state.pendingMakeSearchId && (!sid || String(sid) === String(state.pendingMakeSearchId));
-    if (isWaitingForMake) {
+    const isWaitingForLocal =
+      state.pendingLocalSearchId && (!sid || String(sid) === String(state.pendingLocalSearchId));
+    if (isWaitingForMake || isWaitingForLocal) {
       grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">
         <strong>מחפש כרגע מודעות מתאימות באגורה ולמסירה...</strong>
         <p class="section-sub-sm" style="margin-top:8px;">
-          התוצאות יופיעו כאן אוטומטית מיד עם סיום הסריקה (אין צורך לרענן).
+          התוצאות יופיעו כאן אוטומטית מיד עם סיום הסריקה – אפשר גם לעבור לאפליקציה אחרת ולחזור.
         </p>
       </div>`;
       return;
@@ -773,6 +955,17 @@ window.toggleCardMode = function (event, itemId, mode) {
   }
 };
 
+function formatDimsChip(dimsText) {
+  const s = String(dimsText || "").trim();
+  if (!s) return "";
+  const isEst = s.includes("הערכה") || s.startsWith("~");
+  const clean = s.replace(/\(?\s*הערכה(?:\s+חזותית)?\s*\)?/g, "").trim();
+  if (isEst) {
+    return `<span class="chip chip-spec chip-spec-est" title="מידות משוערות חזותית מתוך צילום המודעה – לא צוינו במפורש על ידי המוכר">מידות משוערות: ${escapeHtml(clean)}</span>`;
+  }
+  return `<span class="chip chip-spec">מידות: ${escapeHtml(s)}</span>`;
+}
+
 function renderItemCard(item, idx = 0) {
   const hasStaged = Boolean(item.staged_image_path);
   const mode = state.cardViewMode[item.id] || (hasStaged ? "staged" : "original");
@@ -795,18 +988,25 @@ function renderItemCard(item, idx = 0) {
       </div>
 
       <div class="item-body">
-        <h3 class="item-title">${escapeHtml(item.title)}</h3>
+        <div class="item-title-row">
+          <h3 class="item-title">${escapeHtml(item.title)}</h3>
+          <button type="button" class="fav-btn ${state.favorites.has(Number(item.id)) ? "is-fav" : ""}" id="favBtn-${item.id}" onclick="toggleFavorite(event, ${item.id})" aria-label="שמור למועדפים" aria-pressed="${state.favorites.has(Number(item.id)) ? "true" : "false"}" title="שמור למועדפים">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="${state.favorites.has(Number(item.id)) ? "currentColor" : "none"}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>
+            </svg>
+          </button>
+        </div>
         <div class="meta-list">
           <span class="chip">${escapeHtml(item.city)} · ${item.distance_km} ק"מ</span>
           <span class="chip">מצב: ${escapeHtml(item.item_condition)}</span>
           <span class="chip">גודל: ${escapeHtml(item.size_class)}</span>
-          ${item.dimensions_text ? `<span class="chip chip-spec">מידות: ${escapeHtml(item.dimensions_text)}</span>` : ""}
+          ${formatDimsChip(item.dimensions_text)}
           ${item.pickup_details ? `<span class="chip chip-spec">${escapeHtml(item.pickup_details)}</span>` : ""}
         </div>
         <p class="item-desc">${escapeHtml(item.short_summary_he || item.description || "")}</p>
 
         <div class="item-actions">
-          <button class="btn btn-terracotta" id="stageBtn-${item.id}" onclick="stageItem(${item.id})">
+          <button class="btn btn-terracotta" id="stageBtn-${item.id}" onclick="${hasStaged ? `viewStagedItem(${item.id})` : `stageItem(${item.id})`}">
             ${hasStaged ? "צפה בהדמיה בחדר שלך" : "הצג לי הדמיה של המוצר בחדר שלי"}
           </button>
 
@@ -854,7 +1054,16 @@ window.openItemModal = function (itemId) {
   const hasStaged = Boolean(item.staged_image_path);
   $("modalRightLabel").textContent = hasStaged ? "הדמיה בחדר שלך" : "תמונת החדר שלך";
   $("modalStagedImg").src = hasStaged ? item.staged_image_path : item.room_image_path;
-  $("modalOrigLink").href = item.listing_url;
+  $("modalOrigLink").href = /^https?:\/\//i.test(String(item.listing_url || "").trim())
+    ? item.listing_url.trim()
+    : "#";
+  const hintInput = $("modalPlacementHint");
+  if (hintInput) hintInput.value = "";
+  const hintBtn = $("modalRestageHintBtn");
+  if (hintBtn) {
+    hintBtn.disabled = state.stagingInFlight.has(itemId);
+    hintBtn.textContent = state.stagingInFlight.has(itemId) ? "מעבד..." : "הנח במיקום הזה";
+  }
   const mStageBtn = $("modalStageBtn");
   const isThisStaging = state.stagingInFlight.has(itemId);
   mStageBtn.dataset.mode = hasStaged ? "download" : "stage";
@@ -889,7 +1098,7 @@ window.openItemModal = function (itemId) {
   }
 
   const specChips = [];
-  if (item.dimensions_text) specChips.push(`<span class="chip chip-spec">מידות: ${escapeHtml(item.dimensions_text)}</span>`);
+  if (item.dimensions_text) specChips.push(formatDimsChip(item.dimensions_text));
   if (item.pickup_details) specChips.push(`<span class="chip chip-spec">${escapeHtml(item.pickup_details)}</span>`);
   if (item.item_condition && item.item_condition !== "לא צוין") specChips.push(`<span class="chip">מצב: ${escapeHtml(item.item_condition)}</span>`);
   if (item.size_class) specChips.push(`<span class="chip">גודל: ${escapeHtml(item.size_class)}</span>`);
@@ -954,9 +1163,45 @@ function closeModal() {
   document.body.style.overflow = "";
 }
 
-window.stageItem = async function (itemId) {
+window.viewStagedItem = function (itemId) {
+  const item = state.catalog.find((x) => x.id === itemId);
+  if (!item || !item.staged_image_path) {
+    stageItem(itemId);
+    return;
+  }
+  state.cardViewMode[itemId] = "staged";
+  const img = $(`img-${itemId}`);
+  if (img) img.src = item.staged_image_path;
+  const card = $(`card-${itemId}`);
+  if (card) {
+    card.querySelectorAll(".card-mode-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mode === "staged");
+    });
+  }
+  openItemModal(itemId);
+
+  // Quietly verify/log deterministic Cache Hit once per session without flickering UI
+  if (!state.cachePinged.has(itemId)) {
+    state.cachePinged.add(itemId);
+    apiFetch("/api/stage-item", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ item_id: itemId }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d && d.quota) renderQuota(d.quota);
+      })
+      .catch(() => {
+        // Non-blocking background telemetry check
+      });
+  }
+};
+
+window.stageItem = async function (itemId, placementHint = "") {
   if (state.stagingInFlight.has(itemId)) return;
   state.stagingInFlight.add(itemId);
+  const cleanHint = String(placementHint || "").trim().slice(0, 140);
 
   const btn = $(`stageBtn-${itemId}`);
   const msg = $(`stageMsg-${itemId}`);
@@ -975,6 +1220,11 @@ window.stageItem = async function (itemId) {
     initMBtn.disabled = true;
     initMBtn.textContent = "מכין הדמיה בחדר שלך...";
   }
+  const initHintBtn = state.activeModalItemId === itemId ? $("modalRestageHintBtn") : null;
+  if (initHintBtn) {
+    initHintBtn.disabled = true;
+    initHintBtn.textContent = "מעבד...";
+  }
   if (imgWrap) imgWrap.classList.add("is-staging");
   if (msg) {
     msg.style.color = "#6a5f54";
@@ -982,10 +1232,12 @@ window.stageItem = async function (itemId) {
   }
 
   try {
+    const reqBody = { item_id: itemId };
+    if (cleanHint) reqBody.placement_hint = cleanHint;
     const res = await apiFetch("/api/stage-item", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ item_id: itemId }),
+      body: JSON.stringify(reqBody),
     });
     const data = await safeJson(res);
     if (data.quota) renderQuota(data.quota);
@@ -1029,25 +1281,81 @@ window.stageItem = async function (itemId) {
       }
     }
   } catch (err) {
-    if (imgWrap) imgWrap.classList.remove("is-staging");
-    if (msg) {
-      msg.style.color = "#d70015";
-      msg.textContent = `שגיאת תקשורת: ${err.message}`;
+    // On iOS/mobile app-switching, the server often finishes staging in the background (~10-18s)
+    let recovered = false;
+    const isNetErr = /load failed|failed to fetch|networkerror|network request failed|abort/i.test(
+      String(err?.message || "")
+    );
+    if (isNetErr) {
+      if (msg) {
+        msg.style.color = "#6a5f54";
+        msg.textContent = "בודק אם ההדמיה הושלמה ברקע...";
+      }
+      for (let check = 0; check < 6; check++) {
+        await new Promise((r) => setTimeout(r, 3000));
+        if (document.visibilityState === "hidden") {
+          await new Promise((resolve) => {
+            const onVis = () => {
+              if (document.visibilityState === "visible") {
+                document.removeEventListener("visibilitychange", onVis);
+                resolve();
+              }
+            };
+            document.addEventListener("visibilitychange", onVis);
+            setTimeout(() => {
+              document.removeEventListener("visibilitychange", onVis);
+              resolve();
+            }, 20000);
+          });
+        }
+        try {
+          await loadCatalog();
+          const refreshed = state.catalog.find((x) => x.id === itemId);
+          if (refreshed && refreshed.staged_image_path) {
+            recovered = true;
+            state.cardViewMode[itemId] = "staged";
+            showToast("ההדמיה שלך מוכנה!", "ok");
+            if (state.activeModalItemId === itemId && !$("itemModal").classList.contains("hidden")) {
+              openItemModal(itemId);
+            }
+            break;
+          }
+        } catch {
+          // keep trying quietly
+        }
+      }
     }
-    showToast(`שגיאת תקשורת: ${err.message}`, "error");
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = "הצג לי הדמיה של המוצר בחדר שלי";
-    }
-    const catchMBtn = getActiveModalBtn();
-    if (catchMBtn && catchMBtn.dataset.mode !== "download") {
-      catchMBtn.disabled = false;
-      catchMBtn.textContent = "הצג לי הדמיה של המוצר בחדר שלי";
+    if (!recovered) {
+      const niceErr = friendlyErrorMessage(err, "החיבור לשרת נקטע זמנית – נסו שוב.");
+      if (imgWrap) imgWrap.classList.remove("is-staging");
+      if (msg) {
+        msg.style.color = "#d70015";
+        msg.textContent = niceErr;
+      }
+      showToast(niceErr, "error");
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "הצג לי הדמיה של המוצר בחדר שלי";
+      }
+      const catchMBtn = getActiveModalBtn();
+      if (catchMBtn && catchMBtn.dataset.mode !== "download") {
+        catchMBtn.disabled = false;
+        catchMBtn.textContent = "הצג לי הדמיה של המוצר בחדר שלי";
+      }
     }
   } finally {
     state.stagingInFlight.delete(itemId);
     const finMBtn = getActiveModalBtn();
     if (finMBtn) finMBtn.disabled = false;
+    const finHintBtn = state.activeModalItemId === itemId ? $("modalRestageHintBtn") : null;
+    if (finHintBtn) {
+      finHintBtn.disabled = false;
+      finHintBtn.textContent = "הנח במיקום הזה";
+    }
+    if (state.deferredCatalogRefresh && state.stagingInFlight.size === 0) {
+      state.deferredCatalogRefresh = false;
+      loadSearches().then(() => loadCatalog()).catch(() => {});
+    }
   }
 };
 
@@ -1127,6 +1435,169 @@ async function loadAuditAndQuarantine() {
     : `<tr><td colspan="6" style="text-align:center;color:#6e6e73;">אין חריגים שנחסמו עדיין.</td></tr>`;
 }
 
+const PENDING_SEARCH_STORAGE_KEY = "roomfit_pending_search_id";
+
+function savePendingLocalSearch(searchId) {
+  try {
+    if (searchId) localStorage.setItem(PENDING_SEARCH_STORAGE_KEY, String(searchId));
+    else localStorage.removeItem(PENDING_SEARCH_STORAGE_KEY);
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+function getSavedPendingLocalSearch() {
+  try {
+    const raw = localStorage.getItem(PENDING_SEARCH_STORAGE_KEY);
+    return raw ? Number(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function updateLiveScanBanner(visible, text = "") {
+  const banner = $("liveScanBanner");
+  const label = $("liveScanText");
+  if (!banner) return;
+  if (visible) {
+    if (label && text) label.textContent = text;
+    banner.classList.remove("hidden");
+  } else {
+    banner.classList.add("hidden");
+  }
+}
+
+function startLocalAsyncPolling(searchId) {
+  if (state.localPollTimer) clearInterval(state.localPollTimer);
+  state.pendingLocalSearchId = searchId;
+  savePendingLocalSearch(searchId);
+
+  const btn = $("submitSearchBtn");
+  const msg = $("searchStatusMsg");
+  if (btn) btn.disabled = true;
+  if (msg) {
+    msg.style.color = "#6a5f54";
+    msg.textContent = "סורק את כל המודעות הרלוונטיות באגורה ולמסירה (אפשר גם לצאת מהאתר ולחזור – התוצאות יחכו כאן)...";
+  }
+  updateLiveScanBanner(true, "אוסף את כל המודעות הרלוונטיות מכל העמודים באגורה ולמסירה...");
+  animateProgress(2);
+
+  let attempts = 0;
+  let polling = false;
+  let lastSeenCount = 0;
+  let switchedToGallery = false;
+
+  const finishPolling = async (itemsCount) => {
+    if (state.localPollTimer) {
+      clearInterval(state.localPollTimer);
+      state.localPollTimer = null;
+    }
+    state.pendingLocalSearchId = null;
+    savePendingLocalSearch(null);
+    updateLiveScanBanner(false);
+    animateProgress(5);
+    if (btn) btn.disabled = false;
+    const doneMsg =
+      itemsCount > 0
+        ? `הסריקה המלאה הושלמה – נמצאו ${itemsCount} פריטים מתאימים!`
+        : "הסריקה הושלמה (0 פריטים מתאימים כרגע). הבקשה במעקב יומי ב-20:00.";
+    if (msg) {
+      msg.style.color = "#1d7f3c";
+      msg.textContent = doneMsg;
+    }
+    showToast(doneMsg, "ok");
+    try {
+      await loadSearches();
+      $("filterSearchId").value = String(searchId);
+      if (state.stagingInFlight.size === 0) {
+        await loadCatalog();
+      } else {
+        state.deferredCatalogRefresh = true;
+      }
+      if (state.activeTab === "audit") await loadAuditAndQuarantine();
+      if (state.activeTab === "search") {
+        setTimeout(() => switchTab("catalog"), 450);
+      }
+    } catch {
+      // ignore transient refresh error
+    }
+  };
+
+  const pollOnce = async () => {
+    if (polling || state.pendingLocalSearchId !== searchId) return;
+    polling = true;
+    attempts += 1;
+    if (attempts === 2) animateProgress(3);
+    if (attempts === 4) animateProgress(4);
+    try {
+      const res = await apiFetch(`/api/searches/${searchId}/status`);
+      if (res.status === 404) {
+        if (state.localPollTimer) clearInterval(state.localPollTimer);
+        state.localPollTimer = null;
+        state.pendingLocalSearchId = null;
+        savePendingLocalSearch(null);
+        updateLiveScanBanner(false);
+        if (btn) btn.disabled = false;
+        return;
+      }
+      const st = await safeJson(res);
+      const countNow = Number(st.items_count || 0);
+      const totalNow = Number(st.items_total || 0);
+      const procNow = Number(st.items_processed || 0);
+
+      if (st.scan_state === "done") {
+        await finishPolling(countNow);
+        return;
+      }
+
+      const liveText =
+        totalNow > 0
+          ? `סורק את כל המודעות הרלוונטיות · נבדקו ${procNow} מתוך ${totalNow} מודעות · נמצאו בינתיים ${countNow} פריטים מתאימים (מתעדכן בזמן אמת)`
+          : "אוסף את כל המודעות הרלוונטיות מכל העמודים באגורה ולמסירה...";
+      updateLiveScanBanner(true, liveText);
+      if (msg) msg.textContent = liveText;
+
+      if (countNow > lastSeenCount) {
+        lastSeenCount = countNow;
+        await loadSearches();
+        $("filterSearchId").value = String(searchId);
+        if (state.stagingInFlight.size === 0) {
+          await loadCatalog();
+        } else {
+          state.deferredCatalogRefresh = true;
+          $("catalogCountBadge").textContent = countNow;
+        }
+        if (!switchedToGallery && state.activeTab === "search") {
+          switchedToGallery = true;
+          showToast("נמצאו פריטים ראשונים – ממשיך לסרוק את שאר האתר ולהוסיף בזמן אמת!", "ok");
+          switchTab("catalog");
+        }
+      }
+    } catch {
+      // Quietly retry on transient network/background hiccup
+    } finally {
+      polling = false;
+    }
+    if (attempts >= 140) {
+      let realCount = lastSeenCount;
+      try {
+        const res = await apiFetch(`/api/searches/${searchId}/status`);
+        if (res.ok) {
+          const st = await safeJson(res);
+          realCount = Number(st.items_count || lastSeenCount);
+        }
+      } catch {
+        // keep lastSeenCount
+      }
+      await finishPolling(realCount);
+    }
+  };
+
+  state.localPollTimer = setInterval(pollOnce, 2500);
+  state._triggerLocalPollNow = pollOnce;
+  pollOnce();
+}
+
 function startMakeResultPolling(searchId) {
   if (state.makePollTimer) clearInterval(state.makePollTimer);
   state.pendingMakeSearchId = searchId;
@@ -1170,6 +1641,7 @@ function animateProgress(activeIdx) {
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
+  loadFavoritesFromStorage();
   initRevealObserver();
 
   const topbar = $("topbar");
@@ -1232,6 +1704,17 @@ document.addEventListener("DOMContentLoaded", async () => {
     stageItem(state.activeModalItemId);
   });
 
+  $("modalRestageHintBtn")?.addEventListener("click", () => {
+    if (!state.activeModalItemId) return;
+    const hint = ($("modalPlacementHint")?.value || "").trim();
+    if (!hint) {
+      showToast("כתבו קודם איפה תרצו להניח את הרהיט בחדר (למשל: ליד החלון השמאלי).", "error");
+      $("modalPlacementHint")?.focus();
+      return;
+    }
+    stageItem(state.activeModalItemId, hint);
+  });
+
   $("compareRange").addEventListener("input", (e) => updateCompareSlider(e.target.value));
   $("btnViewSlider").addEventListener("click", () => setModalCompareView("slider"));
   $("btnViewSide").addEventListener("click", () => setModalCompareView("side"));
@@ -1251,6 +1734,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     $("filterMaxDistance").value = "400";
     $("distValLabel").textContent = "כל הארץ";
     $("sortBy").value = "fit_score";
+    state.quickFilter = "all";
+    document.querySelectorAll(".qfilter-pill").forEach((b) => {
+      b.classList.toggle("active", b.dataset.qfilter === "all");
+    });
     loadCatalog();
   };
 
@@ -1289,7 +1776,15 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     try {
       const fd = new FormData(e.target);
-      if (!inspFile) fd.delete("inspiration_image");
+      fd.set("async_mode", "true");
+      const readyRoom = await compressImageForUpload(roomFile);
+      fd.set("room_image", readyRoom, readyRoom.name || "room.jpg");
+      if (inspFile) {
+        const readyInsp = await compressImageForUpload(inspFile);
+        fd.set("inspiration_image", readyInsp, readyInsp.name || "insp.jpg");
+      } else {
+        fd.delete("inspiration_image");
+      }
       const res = await apiFetch("/api/searches", { method: "POST", body: fd });
       const data = await safeJson(res);
       clearTimeout(t1);
@@ -1301,6 +1796,13 @@ document.addEventListener("DOMContentLoaded", async () => {
         msg.textContent = data.detail || "שגיאה ביצירת החיפוש.";
         showToast(data.detail || "שגיאה ביצירת החיפוש.", "error");
         btn.disabled = false;
+        return;
+      }
+
+      if (data.pipeline_mode === "local_async") {
+        await loadSearches();
+        $("filterSearchId").value = String(data.search_id);
+        startLocalAsyncPolling(data.search_id);
         return;
       }
 
@@ -1326,11 +1828,19 @@ document.addEventListener("DOMContentLoaded", async () => {
       clearTimeout(t1);
       clearTimeout(t2);
       $("pipelineProgress").classList.add("hidden");
+      const niceErr = friendlyErrorMessage(err);
       msg.style.color = "#d70015";
-      msg.textContent = `שגיאה: ${err.message}`;
-      showToast(`שגיאה: ${err.message}`, "error");
+      msg.textContent = niceErr;
+      showToast(niceErr, "error");
+      // In case the request succeeded on the server right as mobile connection blipped
+      try {
+        await loadSearches();
+        await loadCatalog();
+      } catch {
+        // ignore secondary refresh error
+      }
     } finally {
-      btn.disabled = false;
+      if (!state.pendingLocalSearchId) btn.disabled = false;
     }
   });
 
@@ -1345,12 +1855,28 @@ document.addEventListener("DOMContentLoaded", async () => {
       showToast("לא הצלחנו להתחבר לשרת – רעננו את העמוד בעוד רגע.", "error");
     }
   }
+  const isAdminPath = window.location.pathname.replace(/\/+$/, "") === "/admin";
   try {
     await loadSearches();
     await loadCatalog();
+    const savedPendingId = getSavedPendingLocalSearch();
+    if (!isAdminPath && savedPendingId && !state.pendingLocalSearchId) {
+      startLocalAsyncPolling(savedPendingId);
+    }
   } catch {
     // Non-fatal on transient cold start
   }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && state.activeTab !== "audit") {
+      if (state.pendingLocalSearchId && typeof state._triggerLocalPollNow === "function") {
+        state._triggerLocalPollNow();
+      } else {
+        const savedId = getSavedPendingLocalSearch();
+        if (savedId) startLocalAsyncPolling(savedId);
+      }
+    }
+  });
   requestAnimationFrame(() => {
     moveTabIndicator();
     observeReveals();

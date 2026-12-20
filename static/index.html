@@ -4,10 +4,25 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>RoomFit – רהיטי יד שנייה בחלל האמיתי שלך</title>
+  <meta name="description" content="חיפוש אוטומטי באגורה ולמסירה, התאמה חזותית והדמיה ריאליסטית של כל פריט בתוך החדר האמיתי שלך.">
+  <meta name="theme-color" content="#f7f2ea">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="RoomFit">
+  <meta name="application-name" content="RoomFit">
+  <meta property="og:title" content="RoomFit – רהיטי יד שנייה בחלל האמיתי שלך">
+  <meta property="og:description" content="איתור אוטומטי של רהיטי יד שנייה והדמיה ריאליסטית בתוך החדר שלך.">
+  <meta property="og:image" content="/static/icon-512.png?v=20261220d">
+  <meta property="og:type" content="website">
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v=20261220d">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icon-192.png?v=20261220d">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png?v=20261220d">
+  <link rel="shortcut icon" href="/favicon.ico">
+  <link rel="manifest" href="/manifest.webmanifest?v=20261220d">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Heebo:wght@300;400;500;600;700&family=Rubik:wght@300;400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=20261219p">
+  <link rel="stylesheet" href="/static/styles.css?v=20261221b">
 </head>
 <body>
   <!-- Dynamic Daily Quota Alert Banner (shown automatically when <= 5 daily stagings remain) -->
@@ -300,6 +315,17 @@
                 </select>
               </div>
             </div>
+            <div class="quick-filter-row" id="quickFilterRow" role="group" aria-label="סינון מהיר">
+              <button type="button" class="qfilter-pill active" data-qfilter="all" onclick="setQuickFilter('all')">הכול</button>
+              <button type="button" class="qfilter-pill" data-qfilter="favorites" onclick="setQuickFilter('favorites')">מועדפים (<span id="favCountNum" class="num">0</span>)</button>
+              <button type="button" class="qfilter-pill" data-qfilter="like_new" onclick="setQuickFilter('like_new')">מצב כמו חדש</button>
+              <button type="button" class="qfilter-pill" data-qfilter="verified_dims" onclick="setQuickFilter('verified_dims')">עם מידות מאומתות</button>
+            </div>
+          </div>
+
+          <div id="liveScanBanner" class="live-scan-banner hidden" role="status" aria-live="polite">
+            <span class="live-scan-dot" aria-hidden="true"></span>
+            <span id="liveScanText">סורק את כל המודעות הרלוונטיות באתרים...</span>
           </div>
 
           <div id="catalogGrid" class="catalog-grid"></div>
@@ -515,6 +541,14 @@
         <div class="dss-bars" id="modalDssBars"></div>
       </div>
 
+      <div class="modal-placement-box">
+        <label for="modalPlacementHint" class="modal-placement-label">רוצה למקם במקום ספציפי בחדר? (אופציונלי)</label>
+        <div class="modal-placement-row">
+          <input type="text" id="modalPlacementHint" maxlength="140" placeholder="למשל: הנח ליד החלון השמאלי, או החלף את השידה הקיימת...">
+          <button type="button" id="modalRestageHintBtn" class="btn btn-soft btn-sm">הנח במיקום הזה</button>
+        </div>
+      </div>
+
       <div class="modal-footer">
         <button id="modalStageBtn" class="btn btn-terracotta">הצג לי הדמיה של המוצר בחדר שלי</button>
         <a id="modalOrigLink" class="btn btn-soft" target="_blank" rel="noopener">מעבר למודעה המקורית</a>
@@ -535,6 +569,6 @@
     </div>
   </footer>
 
-  <script src="/static/app.js?v=20261219p"></script>
+  <script src="/static/app.js?v=20261221b"></script></script></script></script>
 </body>
 </html>
