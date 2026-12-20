@@ -18,7 +18,11 @@ services:
         value: "@cf/black-forest-labs/flux-2-klein-4b"
       - key: CLOUDFLARE_FALLBACK_MODEL
         value: "@cf/black-forest-labs/flux-2-klein-9b"
-      - key: MONTHLY_IMAGE_LIMIT
-        value: "290"
-      - key: IMAGE_ALERT_THRESHOLD_REMAINING
-        value: "100"
+      - key: DAILY_NEURONS_LIMIT
+        value: "10000"
+      - key: NEURONS_PER_PRIMARY_IMAGE
+        value: "89"
+      - key: NEURONS_PER_FALLBACK_IMAGE
+        value: "1550"
+      - key: DAILY_IMAGE_ALERT_THRESHOLD_REMAINING
+        value: "5"
