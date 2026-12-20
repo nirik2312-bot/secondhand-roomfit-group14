@@ -1,5 +1,6 @@
 Place ONLY the secondhand furniture item ({furniture_type}: "{item_title}") extracted from the second image (input_image_1) naturally inside the real room shown in the first image (input_image_0).
 Additional item details: "{item_description}".
+{scale_guidance}
 CRITICAL BACKGROUND RULES:
 1. Completely IGNORE and discard the seller's background room, walls, windows, curtains, tiles, and clutter from input_image_1 — extract ONLY the furniture object itself.
 2. Preserve 100% of the exact room architecture from input_image_0: walls, floor, windows, ceiling, lighting direction, air conditioner, existing paintings, and existing surrounding furniture. Do NOT add new windows or change the room's floor/walls.
