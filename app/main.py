@@ -397,6 +397,7 @@ def list_active_requests(
 
 
 _RUNNING_SEARCH_IDS: set[int] = set()
+_MAKE_CALLBACK_SEEN_IDS: set[int] = set()
 _SEARCH_PROGRESS: dict[int, dict[str, int]] = {}
 _SEARCH_RUN_LOCK = threading.Lock()
 
@@ -481,36 +482,17 @@ def _execute_make_with_safety_fallback(
     norm_city: str,
     run_id: str,
     make_dispatched: bool,
-    wait_seconds: float = 20.0,
+    wait_seconds: float = 12.0,
 ) -> None:
     """
-    Make-First Resilience Watchdog:
-    1. Waits up to `wait_seconds` for Daniel's Make Scenario (Process 1) to deliver matches to /api/webhook/raw-matches.
-    2. If Make delivers matches -> exits cleanly (100% Make-driven Process 1, zero duplicate scanning).
-    3. If Make failed, was paused, ran out of free ops, or returned 0 matches -> falls back cleanly to local Process 1
-       so the user NEVER gets an empty gallery. Late Make callbacks are deduplicated deterministically via SHA-256.
+    Dual-Source Make + Local Resilience Orchestrator:
+    - Daniel's Make Scenario scans Agora (and posts matches or [] to /api/webhook/raw-matches).
+    - Simultaneously runs our fast local scanner (fetching Lemesira listings live) so the user gets
+      BOTH Agora (from Make) AND Lemesira in one unified gallery without a 20s dead wait!
+    - If Make hasn't called back yet when local finishes with 0 items, waits briefly for Make's callback.
+    - Deterministic SHA-256 deduplication guarantees zero duplicate listings across both sources.
     """
     try:
-        if make_dispatched and wait_seconds > 0:
-            deadline = time.monotonic() + wait_seconds
-            while time.monotonic() < deadline:
-                with get_conn() as conn:
-                    cnt = conn.execute(
-                        "SELECT COUNT(*) FROM raw_matches WHERE search_id = ?",
-                        (search_id,),
-                    ).fetchone()[0]
-                if int(cnt or 0) > 0:
-                    return
-                time.sleep(2.0)
-        log_audit(
-            run_id=f"FB-{uuid.uuid4().hex[:6]}",
-            search_id=search_id,
-            process_name="Process1_MakeFallback",
-            trigger_source="web_app_submit",
-            status="FALLBACK_TRIGGERED",
-            provider_used="agora_lemesira_http",
-            details="make_no_callback_within_window" if make_dispatched else "make_dispatch_failed",
-        )
         _execute_local_search_job(
             search_id,
             furniture_type,
@@ -518,9 +500,25 @@ def _execute_make_with_safety_fallback(
             run_id,
             is_async_full_scan=True,
         )
+        if make_dispatched and wait_seconds > 0:
+            deadline = time.monotonic() + wait_seconds
+            while time.monotonic() < deadline:
+                with _SEARCH_RUN_LOCK:
+                    cb_seen = search_id in _MAKE_CALLBACK_SEEN_IDS
+                if cb_seen:
+                    break
+                with get_conn() as conn:
+                    cnt = conn.execute(
+                        "SELECT COUNT(*) FROM catalog_items WHERE search_id = ?",
+                        (search_id,),
+                    ).fetchone()[0]
+                if int(cnt or 0) > 0:
+                    break
+                time.sleep(1.5)
     finally:
         with _SEARCH_RUN_LOCK:
             _RUNNING_SEARCH_IDS.discard(search_id)
+            _MAKE_CALLBACK_SEEN_IDS.discard(search_id)
 
 
 @app.post("/api/searches")
@@ -905,6 +903,7 @@ def webhook_raw_matches(
 
     with _SEARCH_RUN_LOCK:
         _RUNNING_SEARCH_IDS.add(search_id)
+        _MAKE_CALLBACK_SEEN_IDS.add(search_id)
     try:
         res = run_process2_enrich(
             RawMatchesWebhookPayload(

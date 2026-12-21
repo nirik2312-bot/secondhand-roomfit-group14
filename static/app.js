@@ -1508,7 +1508,7 @@ function startLocalAsyncPolling(searchId) {
     const doneMsg =
       itemsCount > 0
         ? `הסריקה המלאה הושלמה – נמצאו ${itemsCount} פריטים מתאימים!`
-        : "הסריקה הושלמה (0 פריטים מתאימים כרגע). הבקשה במעקב יומי ב-20:00.";
+        : "לא נמצאו כרגע רהיטים מתאימים – נמשיך לחפש עבורך אוטומטית בכל ערב ב-20:00.";
     if (msg) {
       msg.style.color = "#1d7f3c";
       msg.textContent = doneMsg;

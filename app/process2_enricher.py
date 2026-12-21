@@ -1173,6 +1173,18 @@ def run_process2_enrich(
                     extra_image_urls = page_info.get("extra_image_urls", [])
                     page_city = page_info.get("page_city", "")
 
+            # Deterministic Agora CDN image derivation:
+            # When Make sends an Agora /CACHE/YYYY-MM/<id>_O.ASP listing without image_url and Render's US IP
+            # gets HTTP 403 from www.agora.co.il, derive the exact deterministic CDN photo URL directly!
+            if not image_url and "agora.co.il" in m.listing_url.lower():
+                agora_m = re.search(
+                    r"agora\.co\.il/cache/(\d{4}-\d{2})/(\d+)_o\.asp",
+                    m.listing_url,
+                    flags=re.IGNORECASE,
+                )
+                if agora_m:
+                    image_url = f"https://cdn.agora.co.il/deals_images/{agora_m.group(1)}/{agora_m.group(2)}.jpg"
+
             # GATE 2B: Deterministic Sold / Already Given Away Listing Gate
             if is_listing_sold_or_inactive(m.title, description):
                 add_quarantine(

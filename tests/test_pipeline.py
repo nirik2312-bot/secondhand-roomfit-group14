@@ -1762,6 +1762,75 @@ def test_make_webhook_flexible_payload_and_safety_fallback(isolated_env, monkeyp
     assert fallback_ran == [sid + 999]
 
 
+def test_agora_deterministic_cdn_image_derivation_and_empty_make_matches(isolated_env):
+    """When Make sends Agora /CACHE/YYYY-MM/id_O.ASP with empty image_url & Render gets 403, derives cdn.agora.co.il photo cleanly; also accepts empty matches:[]."""
+    client = TestClient(main.app)
+    sid = _seed_search(isolated_env["uploads"], isolated_env["db"])
+
+    class _Resp403:
+        status_code = 403
+        url = "https://cdn.agora.co.il/deals_images/2026-12/3246995.jpg"
+        content = b""
+
+    with (
+        patch.object(process2_enricher, "fetch_listing_page_details", return_value={"ok": False, "error": "HTTP_403"}),
+        patch.object(process2_enricher, "_pooled_get", return_value=_Resp403()),
+        patch.object(
+            process2_enricher,
+            "extract_attributes_with_gemini",
+            return_value=(
+                {
+                    "item_condition": "טוב",
+                    "size_class": "בינוני",
+                    "floor_no_elevator": False,
+                    "neighborhood": "",
+                    "short_summary_he": "שידה מעץ מלא מאגורה",
+                    "category_match": True,
+                },
+                "gemini_text",
+            ),
+        ),
+    ):
+        r_agora = client.post(
+            "/api/webhook/raw-matches",
+            json={
+                "search_id": sid,
+                "trigger_source": "daily_schedule",
+                "matches": [
+                    {
+                        "source_site": "אגורה",
+                        "title": "שידה / קומודה עם מראה מעץ מלא",
+                        "raw_city": "נחושה",
+                        "style_match_level": "גבוהה",
+                        "listing_url": "https://www.agora.co.il/CACHE/2026-12/3246995_O.ASP",
+                        "image_url": "",
+                        "description": None,
+                    }
+                ],
+            },
+            headers={"X-Webhook-Secret": "group14-partb-secret"},
+        )
+        assert r_agora.status_code == 200
+        assert r_agora.json()["items_approved"] == 1
+
+        # Verify derived CDN image URL was saved cleanly
+        items = client.get(f"/api/catalog?search_id={sid}").json()
+        assert len(items) == 1
+        assert items[0]["image_url"] == "https://cdn.agora.co.il/deals_images/2026-12/3246995.jpg"
+        assert items[0]["city"] == "נחושה"
+
+    # Empty matches: [] MUST return HTTP 200 cleanly (never 400!)
+    r_empty = client.post(
+        "/api/webhook/raw-matches",
+        json={"search_id": sid, "trigger_source": "make_webhook", "matches": []},
+        headers={"X-Webhook-Secret": "group14-partb-secret"},
+    )
+    assert r_empty.status_code == 200
+    assert r_empty.json()["items_in"] == 0
+    assert r_empty.json()["items_approved"] == 0
+
+
+
 
 
 
