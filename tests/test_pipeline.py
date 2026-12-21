@@ -1373,6 +1373,63 @@ def test_category_aware_placement_erase_and_hebrew_dimensions():
     assert "extendable" in en_dims and "נפתח" not in en_dims
 
 
+def test_process3_9b_escalation_and_neuron_accounting(isolated_env, monkeypatch):
+    """When 2nd QA check still fails after 4b erase-retry and reserve >= 2500 Neurons, escalates once to 9b and accounts exact Neurons."""
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acc-test")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "tok-test")
+    sid = _seed_search(isolated_env["uploads"], isolated_env["db"])
+    prod_file = isolated_env["uploads"] / "prod_9b.png"
+    prod_file.write_bytes(_make_sample_image((20, 40, 80), (220, 220, 220), size=(640, 480)))
+    with db.get_conn(isolated_env["db"]) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO catalog_items (
+                search_id, source_site, title, city, listing_url, url_hash,
+                image_url, description, visual_spec_en, dimensions_text, item_condition, size_class,
+                distance_km, estimated_delivery_ils, total_cost_ils, fit_score, created_at
+            ) VALUES (?, 'למסירה', 'מיטת נוער', 'באר שבע',
+                      'https://lemesira.co.il/listings/bed-9b', 'hbed9b',
+                      '/media/uploads/prod_9b.png', 'מיטת יחיד 100 על 200',
+                      'Narrow white 3-slat single bed with flat navy mattress',
+                      'אורך 200 · רוחב 100 ס"מ', 'טוב', 'גדול', 0.0, 250, 250, 88, ?)
+            """,
+            (sid, db.utc_now_iso()),
+        )
+        item_id = int(cur.lastrowid)
+
+    img_4b = _make_sample_image((10, 20, 30), (200, 200, 200), size=(512, 512))
+    img_er = _make_sample_image((90, 90, 90), (140, 140, 140), size=(512, 512))
+    img_9b = _make_sample_image((40, 120, 210), (245, 245, 245), size=(512, 512))
+    models_called: list[str] = []
+
+    def fake_flux(**kw):
+        models_called.append(kw["model"])
+        return (img_9b if "9b" in kw["model"] else img_4b), 200, "OK"
+
+    with (
+        patch.object(process3_stager, "_call_cloudflare_flux_once", side_effect=fake_flux),
+        patch.object(process3_stager, "_call_cloudflare_flux_single_input", return_value=(img_er, 200, "OK")),
+        patch.object(
+            process3_stager,
+            "_verify_staging_fidelity_with_gemini",
+            side_effect=[
+                (False, "product_drift", "Too wide, render narrow 100 cm single bed", None),
+                (False, "product_drift", "Still too wide, leave clear gaps beside nightstands", None),
+            ],
+        ),
+    ):
+        res = process3_stager.run_process3_stage_item(
+            item_id, db_path=isolated_env["db"], staged_dir=isolated_env["staged"]
+        )
+
+    assert res["ok"] is True
+    assert res["provider_used"] == "cloudflare_flux2_9b_escalated"
+    assert any("9b" in m for m in models_called)
+    assert res["quota"]["primary_used"] == 3
+    assert res["quota"]["fallback_used"] == 1
+
+
+
 
 
 

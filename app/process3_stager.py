@@ -1005,29 +1005,7 @@ def _run_process3_uncached_locked(
     # STEP 2: PRIMARY PROVIDER (Cloudflare Workers AI FLUX.2 Klein 4B - 100% Free, 10,000 Neurons/day)
     # 3 attempts with Exponential Backoff (2s -> 5s) on transient errors
     cf_ready = bool(settings["CLOUDFLARE_ACCOUNT_ID"] and settings["CLOUDFLARE_API_TOKEN"])
-    if cf_ready and placement_hint == "__QA_9B_TEST__" and settings["CLOUDFLARE_FALLBACK_MODEL"]:
-        cleaned_room_bytes, _, _ = _call_cloudflare_flux_single_input(
-            account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
-            api_token=settings["CLOUDFLARE_API_TOKEN"],
-            model=settings["CLOUDFLARE_IMAGE_MODEL"],
-            prompt=safe_erase_prompt,
-            room_jpeg=room_jpeg,
-        )
-        test_room = cleaned_room_bytes if (cleaned_room_bytes and validate_generated_image_bytes(cleaned_room_bytes)[0]) else room_jpeg
-        fb_bytes, _, fb_err = _call_cloudflare_flux_once(
-            account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
-            api_token=settings["CLOUDFLARE_API_TOKEN"],
-            model=settings["CLOUDFLARE_FALLBACK_MODEL"],
-            prompt=prompt,
-            room_jpeg=test_room,
-            item_jpeg=item_jpeg,
-        )
-        if fb_bytes is not None:
-            generated_bytes = fb_bytes
-            provider_used = "cloudflare_flux2_fallback"
-        else:
-            errors.append(f"qa_9b:{fb_err}")
-    elif cf_ready:
+    if cf_ready:
         for attempt in range(3):
             img_bytes, status_code, err = _call_cloudflare_flux_once(
                 account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
