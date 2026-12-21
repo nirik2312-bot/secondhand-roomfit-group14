@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import threading
+import time
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -16,11 +18,50 @@ PROMPTS_DIR = BASE_DIR / "app" / "prompts"
 for _d in (DATA_DIR, UPLOADS_DIR, STAGED_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
+# Verified live free-tier Gemini Vision models in failover priority order.
+# If the primary model hits 503/429/404/Timeout, we fail over immediately and cool it down for 180s.
+GEMINI_VISION_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3-flash-preview",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
+)
+
+_GEMINI_HEALTH_LOCK = threading.Lock()
+_GEMINI_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def mark_gemini_model_unhealthy(model: str, cooldown_s: float = 180.0) -> None:
+    if not model:
+        return
+    with _GEMINI_HEALTH_LOCK:
+        _GEMINI_MODEL_COOLDOWN_UNTIL[model] = time.monotonic() + max(5.0, float(cooldown_s))
+
+
+def clear_gemini_model_cooldowns() -> None:
+    with _GEMINI_HEALTH_LOCK:
+        _GEMINI_MODEL_COOLDOWN_UNTIL.clear()
+
+
+def get_ordered_gemini_models(primary_model: str) -> list[str]:
+    """Returns deduplicated model list placing currently-healthy models first and cooling-down models last."""
+    raw: list[str] = []
+    for m in (primary_model, *GEMINI_VISION_FALLBACK_MODELS):
+        name = (m or "").strip()
+        if name and name not in raw:
+            raw.append(name)
+    now = time.monotonic()
+    with _GEMINI_HEALTH_LOCK:
+        healthy = [m for m in raw if _GEMINI_MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now]
+        cooling = [m for m in raw if _GEMINI_MODEL_COOLDOWN_UNTIL.get(m, 0.0) > now]
+    return healthy + cooling
+
 
 def get_settings() -> dict:
     return {
         "GEMINI_API_KEY": os.getenv("GEMINI_API_KEY", "").strip(),
-        "GEMINI_TEXT_MODEL": os.getenv("GEMINI_TEXT_MODEL", "gemini-3.1-flash-lite").strip(),
+        "GEMINI_TEXT_MODEL": os.getenv("GEMINI_TEXT_MODEL", "gemini-3.5-flash-lite").strip(),
         "GEMINI_IMAGE_MODEL": os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image").strip(),
         "ENABLE_GEMINI_IMAGE": os.getenv("ENABLE_GEMINI_IMAGE", "false").strip().lower() in ("1", "true", "yes"),
         "CLOUDFLARE_ACCOUNT_ID": os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip(),

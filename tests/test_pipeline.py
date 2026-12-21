@@ -1500,6 +1500,60 @@ def test_process3_proactive_tv_safe_erase_and_missing_tv_restore(isolated_env, m
     assert res["quota"]["fallback_used"] == 1
 
 
+def test_gemini_vision_automatic_model_failover_and_cooldown(monkeypatch):
+    """When primary Gemini model returns 503, failover immediately switches to next healthy model & cools down failing model."""
+    from app import config as app_config
+
+    app_config.clear_gemini_model_cooldowns()
+    monkeypatch.setenv("GEMINI_API_KEY", "live-mock-key")
+    monkeypatch.setenv("GEMINI_TEXT_MODEL", "gemini-3.1-flash-lite")
+
+    called_urls: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, code: int, body: dict):
+            self.status_code = code
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    def fake_post(url, json=None, timeout=None):
+        called_urls.append(url)
+        if "gemini-3.1-flash-lite" in url:
+            return _FakeResp(503, {"error": {"code": 503, "message": "high demand"}})
+        return _FakeResp(
+            200,
+            {"candidates": [{"content": {"parts": [{"text": '{"existing_same_type": true, "ok": 1}'}]}}]},
+        )
+
+    try:
+        with patch.object(process3_stager.requests, "post", side_effect=fake_post):
+            parsed, used_model = process3_stager._call_gemini_json_with_model(
+                parts=[{"text": "hi"}], timeout=10, max_models=4
+            )
+            assert parsed == {"existing_same_type": True, "ok": 1}
+            assert used_model == "gemini-3.5-flash-lite"
+            assert len(called_urls) == 2
+
+            # Second call MUST skip cooled-down gemini-3.1-flash-lite and hit gemini-3.5-flash-lite directly!
+            parsed2, used_model2 = process3_stager._call_gemini_json_with_model(
+                parts=[{"text": "hi again"}], timeout=10, max_models=4
+            )
+            assert parsed2 == {"existing_same_type": True, "ok": 1}
+            assert used_model2 == "gemini-3.5-flash-lite"
+            assert len(called_urls) == 3
+            assert "gemini-3.5-flash-lite" in called_urls[2]
+
+        # Also verify nested [[y0,x0,y1,x1]] box unwrapping
+        assert process3_stager._normalize_box_1000([[100, 50, 700, 900]]) == [100, 50, 700, 900]
+        assert process3_stager._normalize_box_1000([100, 50, 700, 900]) == [100, 50, 700, 900]
+        assert process3_stager._normalize_box_1000([900, 50, 100, 900]) is None
+    finally:
+        app_config.clear_gemini_model_cooldowns()
+
+
+
 
 
 

@@ -32,7 +32,14 @@ def _get_staging_lock(key: str) -> threading.Lock:
         return lock
 
 from app.cloud_persistence import backup_db_to_cloud, persist_media_file
-from app.config import PROMPTS_DIR, STAGED_DIR, UPLOADS_DIR, get_settings
+from app.config import (
+    PROMPTS_DIR,
+    STAGED_DIR,
+    UPLOADS_DIR,
+    get_ordered_gemini_models,
+    get_settings,
+    mark_gemini_model_unhealthy,
+)
 from app.db import (
     add_quarantine,
     get_conn,
@@ -305,14 +312,28 @@ def _call_cloudflare_flux_single_input(
         return None, 503, f"CF_ERASE_ERR:{exc}"
 
 
+def _normalize_box_1000(box: Any) -> Optional[list[int]]:
+    """Unwraps [ymin, xmin, ymax, xmax] or nested [[ymin, xmin, ymax, xmax]] into 4 clean ints."""
+    if isinstance(box, list) and len(box) == 1 and isinstance(box[0], list):
+        box = box[0]
+    if not isinstance(box, list) or len(box) != 4:
+        return None
+    try:
+        vals = [int(round(float(v))) for v in box]
+        if 0 <= vals[0] < vals[2] <= 1000 and 0 <= vals[1] < vals[3] <= 1000:
+            return vals
+    except Exception:
+        return None
+    return None
+
+
 def _crop_item_by_box(item_jpeg: bytes, box_1000: Any) -> bytes:
     """Tightly crop listing image around Gemini's [ymin, xmin, ymax, xmax] (0..1000) box to eliminate seller room clutter."""
-    if not isinstance(box_1000, list) or len(box_1000) != 4:
+    norm = _normalize_box_1000(box_1000)
+    if norm is None:
         return item_jpeg
     try:
-        y0, x0, y1, x1 = [float(v) for v in box_1000]
-        if not (0 <= y0 < y1 <= 1000 and 0 <= x0 < x1 <= 1000):
-            return item_jpeg
+        y0, x0, y1, x1 = [float(v) for v in norm]
         bw, bh = (x1 - x0) / 1000.0, (y1 - y0) / 1000.0
         # Only crop when target item is a genuine sub-region of a wider room shot
         if bw < 0.14 or bh < 0.14 or (bw * bh) > 0.80:
@@ -342,35 +363,41 @@ def _crop_item_by_box(item_jpeg: bytes, box_1000: Any) -> bytes:
         return item_jpeg
 
 
-def _call_gemini_json_with_retry(
+def _call_gemini_json_with_model(
     *,
     parts: list[dict[str, Any]],
-    timeout: int = 18,
-    max_attempts: int = 3,
-) -> Optional[dict[str, Any]]:
-    """Resilient zero-Neuron Gemini Vision JSON caller with retry on transient 429/500/502/503/504/Timeout."""
+    timeout: int = 12,
+    max_models: int = 4,
+) -> tuple[Optional[dict[str, Any]], str]:
+    """
+    Resilient zero-Neuron Gemini Vision JSON caller with automatic multi-model failover
+    and 180s outage cooldown (handles 503/429/404/Timeout spikes without stalling or failing open).
+    Returns (parsed_dict_or_none, model_used_or_empty).
+    """
     settings = get_settings()
     api_key = settings["GEMINI_API_KEY"]
     if not api_key or api_key == "test-fake-key":
-        return None
-    model = settings["GEMINI_TEXT_MODEL"]
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        return None, ""
+    models_to_try = get_ordered_gemini_models(settings["GEMINI_TEXT_MODEL"])[: max(1, int(max_models))]
     payload = {
         "contents": [{"parts": parts}],
         "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
     }
-    for attempt in range(max_attempts):
+    for idx, cand_model in enumerate(models_to_try):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent?key={api_key}"
+        is_last = idx == len(models_to_try) - 1
+        step_timeout = timeout if is_last else min(timeout, 9)
         try:
-            resp = requests.post(url, json=payload, timeout=timeout)
-            if resp.status_code in TRANSIENT_HTTP_CODES and attempt < max_attempts - 1:
-                time.sleep(1.2 * (attempt + 1))
+            resp = requests.post(url, json=payload, timeout=step_timeout)
+            if resp.status_code in TRANSIENT_HTTP_CODES or resp.status_code == 404:
+                mark_gemini_model_unhealthy(cand_model, cooldown_s=300.0 if resp.status_code == 404 else 180.0)
                 continue
             if resp.status_code != 200:
-                return None
+                continue
             cand_parts = resp.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
             text = next((str(p["text"]).strip() for p in cand_parts if isinstance(p, dict) and p.get("text")), "")
             if not text:
-                return None
+                continue
             if text.startswith("```"):
                 text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
             if not text.startswith(("{", "[")) and "{" in text and "}" in text:
@@ -378,15 +405,25 @@ def _call_gemini_json_with_retry(
             parsed = json.loads(text)
             if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
                 parsed = parsed[0]
-            return parsed if isinstance(parsed, dict) else None
+            if isinstance(parsed, dict):
+                return parsed, cand_model
         except requests.Timeout:
-            if attempt < max_attempts - 1:
-                time.sleep(1.0)
-                continue
-            return None
+            mark_gemini_model_unhealthy(cand_model, cooldown_s=180.0)
+            continue
         except Exception:
-            return None
-    return None
+            continue
+    return None, ""
+
+
+def _call_gemini_json_with_retry(
+    *,
+    parts: list[dict[str, Any]],
+    timeout: int = 14,
+    max_attempts: int = 3,
+) -> Optional[dict[str, Any]]:
+    """Backward-compatible wrapper around _call_gemini_json_with_model."""
+    parsed, _ = _call_gemini_json_with_model(parts=parts, timeout=timeout, max_models=max(max_attempts, 4))
+    return parsed
 
 
 def _analyze_scene_before_staging(
@@ -397,20 +434,23 @@ def _analyze_scene_before_staging(
     visual_spec_en: str,
 ) -> dict[str, Any]:
     """
-    Zero-Neuron Pre-Staging Scene Analyzer (Gemini Vision):
+    Zero-Neuron Pre-Staging Scene Analyzer (Gemini Vision with automatic failover):
     1. Detects if Image 1 (user's room) ALREADY contains an existing furniture piece of the same type to replace
-       -> triggers proactive Erase-Then-Insert directly (prevents old-furniture repainting AND saves 33% Neurons!).
+       -> triggers proactive TV-safe Erase-Then-Insert directly (prevents old-furniture repainting!).
     2. Inventories major surrounding room items (especially any TV sitting on top of the old stand, piano keyboard,
        sofa, bed, guitar) so they are explicitly protected during erase & insert.
-    3. Detects wide multi-furniture seller room photos (e.g. "ספה ושולחן") where the target item is < 45% of the frame
-       and returns a tight crop box so seller sofas/walls never leak in.
+    3. Extracts an exact LEFT-TO-RIGHT structural blueprint (item_visual_spec_en) from Image 2 so Process 3 ALWAYS
+       has exact column/drawer/door/step/color specs even if Process 2 had no visual_spec_en!
+    4. Detects wide multi-furniture seller room photos where the target item is < 45% of the frame for tight cropping.
     """
     default_out = {
         "existing_same_type": False,
         "tv_on_old_furniture": False,
         "preserve_items_en": "",
+        "item_visual_spec_en": "",
         "needs_crop": False,
         "target_box_1000": None,
+        "gemini_model": "",
     }
     try:
         room_b64 = base64.b64encode(_to_jpeg_bytes(room_jpeg, max_dim=512)).decode("ascii")
@@ -423,17 +463,18 @@ def _analyze_scene_before_staging(
             f'- "existing_same_type": true if Image 1 ALREADY contains an existing {base_ftype_en} in the room that will need to be replaced; false if the room is empty or has no existing {base_ftype_en}.\n'
             f'- "tv_on_old_furniture": true ONLY if Image 1 shows a television screen resting directly on top of (or mounted right above) the existing {base_ftype_en} being replaced; else false.\n'
             '- "preserve_items": short list of 3-5 prominent surrounding objects in Image 1 that MUST stay completely untouched (e.g. ["large black flat-screen TV", "black piano keyboard on left", "acoustic guitar on wall"]).\n'
+            f'- "item_visual_spec_en": concise 1-sentence ENGLISH structural blueprint (max 230 chars) of the exact {base_ftype_en} in Image 2 going STRICTLY LEFT-TO-RIGHT: exact column/section count, exact left-to-right arrangement of drawers/doors/open shelves, hardware/handles, step/rail heights, legs/flush base, material and colors.\n'
             f'- "needs_crop": true ONLY if the target {base_ftype_en} in Image 2 occupies LESS than ~45% of Image 2 because Image 2 is a wide multi-furniture room shot (e.g. a coffee table surrounded by a big sofa and brick wall); false if the target piece already fills most of Image 2.\n'
             f'- "target_box_1000": [ymin, xmin, ymax, xmax] integers in 0..1000 tightly bounding ONLY the single {base_ftype_en} in Image 2, or null if needs_crop is false.'
         )
-        parsed = _call_gemini_json_with_retry(
+        parsed, gem_model = _call_gemini_json_with_model(
             parts=[
                 {"text": pre_prompt},
                 {"inline_data": {"mime_type": "image/jpeg", "data": room_b64}},
                 {"inline_data": {"mime_type": "image/jpeg", "data": item_b64}},
             ],
-            timeout=14,
-            max_attempts=2,
+            timeout=12,
+            max_models=4,
         )
         if not parsed:
             return default_out
@@ -443,14 +484,14 @@ def _analyze_scene_before_staging(
             if isinstance(preserve_raw, list)
             else str(preserve_raw or "").strip()[:180]
         )
-        box = parsed.get("target_box_1000")
-        box_clean = [int(v) for v in box] if isinstance(box, list) and len(box) == 4 else None
         return {
             "existing_same_type": bool(parsed.get("existing_same_type", False)),
             "tv_on_old_furniture": bool(parsed.get("tv_on_old_furniture", False)),
             "preserve_items_en": preserve_str,
+            "item_visual_spec_en": str(parsed.get("item_visual_spec_en") or "").strip()[:240],
             "needs_crop": bool(parsed.get("needs_crop", False)),
-            "target_box_1000": box_clean,
+            "target_box_1000": _normalize_box_1000(parsed.get("target_box_1000")),
+            "gemini_model": gem_model,
         }
     except Exception:
         return default_out
@@ -517,30 +558,30 @@ def _verify_staging_fidelity_with_gemini(
             f"- Image 3: AI-STAGED OUTPUT.\n\n"
             "STEP 1: Observe and inventory BEFORE giving verdicts. Fill every field strictly:\n"
             '- "image1_room_objects": list the 3-5 largest non-target objects in Image 1 (especially any TV screen, sofa, bed, piano keyboard, dining table, or wall guitar).\n'
-            '- "missing_major_user_objects": list ONLY major items from image1_room_objects that VANISHED or were deleted/greyed-out in Image 3 '
+            '- "missing_major_user_objects": list ONLY major items from image1_room_objects that VANISHED or were removed/greyed-out in Image 3 '
             "(specifically a TV screen, sofa, bed, piano keyboard, or main wall decor — ignore tiny side stools/small plants if a wider console naturally overlaps a corner). Empty list [] if all major items survived!\n"
-            '- "image2_structure_count": concise count of columns/sections, drawers, doors, open shelves, slats, and color layout of the target piece in Image 2.\n'
-            '- "image3_structure_count": concise count of columns/sections, drawers, doors, open shelves, slats, and color layout ACTUALLY VISIBLE on the placed piece in Image 3.\n'
-            '- "structure_exact_match": true ONLY if Image 3 clearly reproduces Image 2\'s column/section count, drawer/door vs open-shelf layout, rail/headboard height, color placement, and silhouette '
-            "(ignore hairline seams on a drawer face); MUST be false if columns are missing (e.g. 2 instead of 3), drawers became empty open shelves, slat height changed, or Image 1's old furniture was merely repainted!\n"
-            '- "seller_room_leaked": true if Image 3 copied the seller\'s wall texture (brick/sliding doors), rug, sofa, or large background items from Image 2 instead of keeping Image 1\'s room; else false.\n'
+            '- "image2_left_to_right_layout": concise LEFT-TO-RIGHT layout of columns/sections, drawers, doors, open shelves, slats, steps, and color layout of the target piece in Image 2.\n'
+            '- "image3_left_to_right_layout": concise LEFT-TO-RIGHT layout ACTUALLY VISIBLE on the placed piece in Image 3.\n'
+            '- "structure_exact_match": true ONLY if Image 3 clearly reproduces Image 2\'s exact column/section count, drawer/door vs open-shelf layout, EXACT LEFT-TO-RIGHT ORDER (NOT mirrored or swapped left/right!), rail/step/headboard height, color placement, and silhouette '
+            "(ignore hairline seams on a drawer face); MUST be false if columns are missing (e.g. 2 instead of 3), drawers became empty open shelves, left/right sections were swapped/mirrored, slat height changed, or Image 1's old furniture was merely repainted!\n"
+            '- "seller_room_leaked": true if Image 3 copied the seller\'s wall texture (brick/sliding doors), rug, sofa, or large background items/soundbar from Image 2 instead of keeping Image 1\'s room; else false.\n'
             '- "scale_accurate": true ONLY if Image 3 matches the physical width & height proportions of Image 2 (MUST be false if a narrow 90-100 cm single bed was stretched to a wide 180-200 cm king bed, or any piece is ~2x wrong width/height).\n'
             '- "target_box_1000": [ymin, xmin, ymax, xmax] integers in 0..1000 tightly bounding ONLY the target '
             f"{furniture_type_en} inside Image 2, or null if unsure.\n"
-            '- "fix_instruction": if ANY check failed, one crisp English sentence (max 210 chars) naming the exact missing item or column/drawer/scale fix; else "".'
+            '- "fix_instruction": if ANY check failed, one crisp English sentence (max 210 chars) naming the exact missing item or exact left-to-right column/drawer/door/scale fix; else "".'
         )
-        parsed = _call_gemini_json_with_retry(
+        parsed, _qa_model = _call_gemini_json_with_model(
             parts=[
                 {"text": check_prompt},
                 {"inline_data": {"mime_type": "image/jpeg", "data": room_b64}},
                 {"inline_data": {"mime_type": "image/jpeg", "data": item_b64}},
                 {"inline_data": {"mime_type": "image/jpeg", "data": staged_b64}},
             ],
-            timeout=18,
-            max_attempts=3,
+            timeout=14,
+            max_models=4,
         )
         if not parsed:
-            return True, "", "", None
+            return True, "qa_unavailable", "", None
         missing_raw = parsed.get("missing_major_user_objects")
         missing_items = [str(x).strip() for x in missing_raw if str(x).strip()] if isinstance(missing_raw, list) else []
         seller_leaked = bool(parsed.get("seller_room_leaked", False))
@@ -548,8 +589,7 @@ def _verify_staging_fidelity_with_gemini(
         room_ok = bool(parsed.get("room_preserved", True)) and (not seller_leaked)
         struct_ok = bool(parsed.get("structure_exact_match", parsed.get("product_faithful", True)))
         scale_ok = bool(parsed.get("scale_accurate", True))
-        box = parsed.get("target_box_1000")
-        box_clean = [int(v) for v in box] if isinstance(box, list) and len(box) == 4 else None
+        box_clean = _normalize_box_1000(parsed.get("target_box_1000"))
         fix_note = str(parsed.get("fix_instruction") or "").strip()[:220]
         if seller_leaked or not room_ok:
             return False, "room_swapped", fix_note, box_clean
@@ -559,7 +599,7 @@ def _verify_staging_fidelity_with_gemini(
             return False, "missing_user_object", merged_fix[:220], box_clean
         if not struct_ok or not scale_ok:
             return False, "product_drift", fix_note, box_clean
-        return True, "", "", box_clean
+        return True, f"qa_ok:{_qa_model}" if _qa_model else "", "", box_clean
     except Exception:
         return True, "", "", None
 
@@ -1054,10 +1094,22 @@ def _run_process3_uncached_locked(
         )
 
     visual_spec_en = (item.get("visual_spec_en") or "").strip()
+
+    # Pre-staging 0-Neuron scene analysis FIRST: detects existing replaceable piece, TV/keyboard to protect,
+    # wide combo crop, AND recovers exact left-to-right item_visual_spec_en whenever DB spec is empty/short!
+    scene_info = _analyze_scene_before_staging(
+        room_jpeg=room_jpeg,
+        item_jpeg=item_jpeg,
+        base_ftype_en=base_ftype_en,
+        visual_spec_en=visual_spec_en or f"the {ftype_en} in image 2",
+    )
+    pre_spec = (scene_info.get("item_visual_spec_en") or "").strip()
+    if pre_spec and (not visual_spec_en or len(visual_spec_en) < 60 or "left" not in visual_spec_en.lower()):
+        visual_spec_en = pre_spec
     if not visual_spec_en:
         visual_spec_en = (
             f"Exact {ftype_en} photographed in image 1 (preserve every drawer, door, open shelf, column/slat count, "
-            f"rail height, legs/base, color, and true physical width faithfully)."
+            f"exact left-to-right order, rail height, legs/base, color, and true physical width faithfully)."
         )
 
     prompt = load_prompt_template().format(
@@ -1075,22 +1127,16 @@ def _run_process3_uncached_locked(
     primary_calls_made = 0
     fallback_calls_made = 0
 
-    # Pre-staging 0-Neuron scene analysis: detects existing replaceable piece, TV/keyboard to protect, and wide combo crop
-    scene_info = _analyze_scene_before_staging(
-        room_jpeg=room_jpeg,
-        item_jpeg=item_jpeg,
-        base_ftype_en=base_ftype_en,
-        visual_spec_en=visual_spec_en,
-    )
     pre_cropped = False
-    if scene_info["needs_crop"] and scene_info["target_box_1000"]:
+    if scene_info.get("needs_crop") and scene_info.get("target_box_1000"):
         cropped_item = _crop_item_by_box(item_jpeg, scene_info["target_box_1000"])
         if cropped_item != item_jpeg:
             item_jpeg = cropped_item
             pre_cropped = True
 
-    preserve_en = scene_info["preserve_items_en"]
-    tv_on_old = scene_info["tv_on_old_furniture"]
+    preserve_en = scene_info.get("preserve_items_en") or ""
+    tv_on_old = bool(scene_info.get("tv_on_old_furniture"))
+    pre_gem_model = (scene_info.get("gemini_model") or "").strip()
     if preserve_en:
         prompt += (
             f"\nMANDATORY ROOM OBJECTS IN image 0 TO KEEP 100% INTACT & VISIBLE: {preserve_en}. "
@@ -1285,6 +1331,8 @@ def _run_process3_uncached_locked(
     #          (b) seller room leakage -> auto-crops target item & retries on ORIGINAL room_jpeg;
     #          (c) structural/scale drift -> erase-then-insert on 4b (or escalates to 9b if proactive erase already ran).
     fidelity_flags: list[str] = []
+    if pre_gem_model:
+        fidelity_flags.append(f"pre_gem={pre_gem_model}")
     if proactive_erase_used:
         fidelity_flags.append("proactive_erase_insert=true")
 
@@ -1300,7 +1348,10 @@ def _run_process3_uncached_locked(
             visual_spec_en=visual_spec_en,
             dims_en=dims_en,
         )
+        if is_faithful and failure_type:
+            fidelity_flags.append(failure_type)
         if not is_faithful:
+            fidelity_flags.append(f"qa_fail={failure_type}")
             retry_item_jpeg = _crop_item_by_box(item_jpeg, target_box) if target_box else item_jpeg
             fb_model = settings["CLOUDFLARE_FALLBACK_MODEL"]
             can_escalate_9b = bool(

@@ -29,7 +29,12 @@ from app.cities import (
     normalize_city,
 )
 from app.cloud_persistence import backup_db_to_cloud, persist_media_file
-from app.config import ALLOWED_DOMAINS, get_settings
+from app.config import (
+    ALLOWED_DOMAINS,
+    get_ordered_gemini_models,
+    get_settings,
+    mark_gemini_model_unhealthy,
+)
 from app.db import (
     add_quarantine,
     get_conn,
@@ -934,7 +939,7 @@ def extract_attributes_with_gemini(
         '- "estimated_dimensions_cm": רק אם "dimensions_text" ריק וראית בבירור את הפריט בתמונת המודעה – שער את המידות החיצוניות הסבירות שלו בס"מ לפי עוגנים חזותיים בצילום (מרצפות 30–60 ס"מ, משקוף דלת ~200x80 ס"מ, שקע קיר, רהיטים סמוכים או מספר מושבים/דלתות/מגירות), בפורמט מדויק "רוחב X · עומק Y · גובה Z ס\\"מ" (או "רוחב X · גובה Y ס\\"מ" לתמונה/מראה/טלוויזיה). אם כבר יש מידות ב-"dimensions_text" או שלא ניתן להעריך מהתמונה – החזר מחרוזת ריקה\n'
         '- "pickup_details": פרטי איסוף חשובים אם מופיעים בטקסט או בתמונות (קומה, יש/ללא מעלית, נדרש/ללא פירוק) בפורמט קצר למשל "קומה 3 · יש מעלית · ללא פירוק"; אחרת מחרוזת ריקה\n'
         '- "short_summary_he": תיאור נקי, מסודר ומועיל בעברית עד 210 תווים שמרכז את כל המידע החשוב מהטקסט ומהתמונות: מותג/דגם, מידות מסודרות, תכונות מיוחדות (לא חכמה / נפתחת למיטה / ארגז מצעים / מדפים), אביזרים נלווים (שלט, מתקן תלייה, מזרן) ופגמים אם יש. אל תכתוב משפטים ריקים כמו "למסירה בחינם בעיר X" או "פרטים נוספים בתמונות" – שלוף וכתוב את הפרטים עצמם!\n'
-        '- "visual_spec_en": concise 1-sentence ENGLISH structural description (max 220 chars) of the exact physical geometry seen in the listing photo for image-generation fidelity: exact count of columns/drawers/doors/open shelves/slats/seats, single/twin vs double/king bed size, exact headboard/rail height (low vs tall), base/legs style, proportions (narrow/wide/low/tall), material, and colors (e.g. "narrow single/twin white wooden bed frame with very low 2-slat head and foot rails barely rising above a thin dark navy mattress"). Empty string if no photo.\n'
+        '- "visual_spec_en": concise 1-sentence ENGLISH structural description (max 220 chars) of the exact physical geometry seen in the listing photo going STRICTLY LEFT-TO-RIGHT: exact count and left-to-right order of columns/drawers/doors/open shelves/slats/seats, single/twin vs double/king bed size, exact headboard/rail height (low vs tall), hardware/handles, base/legs style, proportions (narrow/wide/low/tall), material, and colors (e.g. "wide white TV console with 2 stacked black drawers on left, center open shelf above black drawer, and 2 stacked black drawers on right, flush floor base"). Empty string if no photo.\n'
         f"{vision_instructions}\n"
         f"סוג מבוקש: {furniture_type}\n"
         f"כותרת: {title}\n"
@@ -960,13 +965,17 @@ def extract_attributes_with_gemini(
                 "responseMimeType": "application/json",
             },
         }
+        models_to_try = get_ordered_gemini_models(model)[:4]
         last_err = "fallback_parse_error"
-        for attempt in range(2):
+        for idx, cand_model in enumerate(models_to_try):
+            cand_url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent?key={api_key}"
+            is_last = idx == len(models_to_try) - 1
+            step_timeout = req_timeout if is_last else min(req_timeout, 11)
             try:
-                resp = _pooled_post(url, json=payload, timeout=req_timeout)
-                if resp.status_code == 429 and attempt == 0:
-                    last_err = "fallback_http_429"
-                    time.sleep(3.0)
+                resp = _pooled_post(cand_url, json=payload, timeout=step_timeout)
+                if resp.status_code in (404, 408, 429, 500, 502, 503, 504):
+                    last_err = f"fallback_http_{resp.status_code}"
+                    mark_gemini_model_unhealthy(cand_model, cooldown_s=300.0 if resp.status_code == 404 else 180.0)
                     continue
                 if resp.status_code != 200:
                     return None, f"fallback_http_{resp.status_code}"
@@ -975,7 +984,7 @@ def extract_attributes_with_gemini(
                 text = next((str(p["text"]).strip() for p in parts if isinstance(p, dict) and p.get("text")), "")
                 if not text:
                     last_err = "fallback_empty_text"
-                    break
+                    continue
                 if text.startswith("```"):
                     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
                 if not text.startswith(("{", "[")) and "{" in text and "}" in text:
@@ -984,16 +993,16 @@ def extract_attributes_with_gemini(
                 if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
                     parsed = parsed[0]
                 if not isinstance(parsed, dict):
-                    return None, "fallback_non_dict"
+                    last_err = "fallback_non_dict"
+                    continue
                 return parsed, "ok"
             except requests.Timeout:
                 last_err = "fallback_timeout"
-                if attempt == 0:
-                    continue
-                break
+                mark_gemini_model_unhealthy(cand_model, cooldown_s=180.0)
+                continue
             except Exception:
                 last_err = "fallback_parse_error"
-                break
+                continue
         return None, last_err
 
     parsed, err_code = _invoke_gemini(full_parts, 24 if extra_b64s else 20)
