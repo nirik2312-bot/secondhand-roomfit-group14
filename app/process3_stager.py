@@ -299,44 +299,90 @@ def _call_cloudflare_flux_single_input(
         return None, 503, f"CF_ERASE_ERR:{exc}"
 
 
+def _crop_item_by_box(item_jpeg: bytes, box_1000: Any) -> bytes:
+    """Tightly crop listing image around Gemini's [ymin, xmin, ymax, xmax] (0..1000) box to eliminate seller room clutter."""
+    if not isinstance(box_1000, list) or len(box_1000) != 4:
+        return item_jpeg
+    try:
+        y0, x0, y1, x1 = [float(v) for v in box_1000]
+        if not (0 <= y0 < y1 <= 1000 and 0 <= x0 < x1 <= 1000):
+            return item_jpeg
+        bw, bh = (x1 - x0) / 1000.0, (y1 - y0) / 1000.0
+        # Only crop when target item is a genuine sub-region of a wider room shot
+        if bw < 0.14 or bh < 0.14 or (bw * bh) > 0.80:
+            return item_jpeg
+        with Image.open(io.BytesIO(item_jpeg)) as img:
+            rgb = ImageOps.exif_transpose(img).convert("RGB")
+            try:
+                w, h = rgb.size
+                pad_x = int(w * bw * 0.10)
+                pad_y = int(h * bh * 0.10)
+                left = max(0, int(w * (x0 / 1000.0)) - pad_x)
+                top = max(0, int(h * (y0 / 1000.0)) - pad_y)
+                right = min(w, int(w * (x1 / 1000.0)) + pad_x)
+                bottom = min(h, int(h * (y1 / 1000.0)) + pad_y)
+                if (right - left) < 96 or (bottom - top) < 96:
+                    return item_jpeg
+                cropped = rgb.crop((left, top, right, bottom))
+                try:
+                    out = io.BytesIO()
+                    cropped.save(out, format="JPEG", quality=90)
+                    return out.getvalue()
+                finally:
+                    cropped.close()
+            finally:
+                rgb.close()
+    except Exception:
+        return item_jpeg
+
+
 def _verify_staging_fidelity_with_gemini(
     *,
+    room_jpeg: bytes,
     item_jpeg: bytes,
     staged_bytes: bytes,
     furniture_type_en: str,
     visual_spec_en: str,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, str, Optional[list[int]]]:
     """
-    Zero-Neuron Post-Staging Structural Fidelity Gate using free Gemini 3.1 Flash-Lite Vision.
-    Compares the seller's listing photo against the staged room photo to catch "old-furniture repainting"
-    or wrong compartment/drawer/door counts.
-    Returns (is_faithful, english_fix_instruction). Fails open (True, '') on API errors/missing key.
+    Zero-Neuron 3-Image Post-Staging QA Gate using free Gemini 3.1 Flash-Lite Vision.
+    Verifies BOTH:
+      1. Room preservation (staged image is unmistakably the user's real room, NOT the seller's room/sofa/rug).
+      2. Product structural fidelity (exact compartments, drawers, doors, shape, colors — not repainted old stand).
+    Returns (is_faithful, failure_type, english_fix_instruction, target_box_1000).
+    Fails open (True, '', '', None) on API errors/missing key.
     """
     settings = get_settings()
     api_key = settings["GEMINI_API_KEY"]
     if not api_key or api_key == "test-fake-key":
-        return True, ""
+        return True, "", "", None
     model = settings["GEMINI_TEXT_MODEL"]
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
     try:
+        room_b64 = base64.b64encode(_to_jpeg_bytes(room_jpeg, max_dim=512)).decode("ascii")
         item_b64 = base64.b64encode(_to_jpeg_bytes(item_jpeg, max_dim=512)).decode("ascii")
         staged_b64 = base64.b64encode(_to_jpeg_bytes(staged_bytes, max_dim=512)).decode("ascii")
         check_prompt = (
-            f"You are a strict interior-design QA inspector. Image 1 is a secondhand listing photo of a {furniture_type_en} "
-            f"({visual_spec_en}). Image 2 is an AI-staged room where that exact furniture should be placed.\n"
-            "Compare ONLY the furniture piece itself between Image 1 and Image 2.\n"
-            "Return strict JSON only:\n"
-            '- "faithful": true if the placed furniture in Image 2 clearly matches Image 1 in structure, section/column/drawer/door/shelf count, '
-            "silhouette, width proportions, and main colors; false if it merely repainted an existing old stand with wrong compartments/sections, "
-            "dropped columns/drawers, or looks like a completely different piece.\n"
-            '- "fix_instruction": if faithful is false, one crisp English sentence (max 180 chars) describing the exact structural discrepancy to fix '
-            '(e.g. "Draw all 3 wide columns with 2 stacked black drawers on both left and right sides and open white shelf over black drawer in center, spanning full width"). Otherwise empty string.'
+            f"You are a strict interior-design QA inspector.\n"
+            f"- Image 1 is the USER'S ORIGINAL ROOM.\n"
+            f"- Image 2 is a secondhand LISTING PHOTO showing a {furniture_type_en} ({visual_spec_en}).\n"
+            f"- Image 3 is the AI-STAGED OUTPUT that must show ONLY the {furniture_type_en} from Image 2 placed inside the USER'S ROOM from Image 1.\n"
+            "Inspect BOTH checks strictly and return JSON only:\n"
+            '- "room_preserved": true if Image 3 is clearly the USER\'S room from Image 1 (same walls, floor, decor, room layout); '
+            "false if Image 3 copied the seller's room, brick/walls, rug, sofa, or other extra furniture from Image 2 instead of keeping Image 1's room.\n"
+            '- "product_faithful": true if the placed furniture in Image 3 clearly matches the target furniture in Image 2 in structure, '
+            "section/column/drawer/door/shelf count, silhouette, width proportions, and main colors; false if it merely repainted an old stand from Image 1 "
+            "with wrong compartments/sections, dropped columns/drawers, or looks like a different piece.\n"
+            '- "target_box_1000": [ymin, xmin, ymax, xmax] integers in 0..1000 bounding ONLY the target '
+            f"{furniture_type_en} inside Image 2 (tight around that single piece, excluding surrounding sofas/walls/rugs), or null if unsure.\n"
+            '- "fix_instruction": if either check is false, one crisp English sentence (max 180 chars) describing the exact fix needed. Otherwise empty string.'
         )
         payload = {
             "contents": [
                 {
                     "parts": [
                         {"text": check_prompt},
+                        {"inline_data": {"mime_type": "image/jpeg", "data": room_b64}},
                         {"inline_data": {"mime_type": "image/jpeg", "data": item_b64}},
                         {"inline_data": {"mime_type": "image/jpeg", "data": staged_b64}},
                     ]
@@ -344,9 +390,9 @@ def _verify_staging_fidelity_with_gemini(
             ],
             "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
         }
-        resp = requests.post(url, json=payload, timeout=14)
+        resp = requests.post(url, json=payload, timeout=15)
         if resp.status_code != 200:
-            return True, ""
+            return True, "", "", None
         text = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
         if text.startswith("```"):
             text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
@@ -354,12 +400,19 @@ def _verify_staging_fidelity_with_gemini(
         if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
             parsed = parsed[0]
         if not isinstance(parsed, dict):
-            return True, ""
-        faithful = bool(parsed.get("faithful", True))
+            return True, "", "", None
+        room_ok = bool(parsed.get("room_preserved", True))
+        prod_ok = bool(parsed.get("product_faithful", True))
+        box = parsed.get("target_box_1000")
+        box_clean = [int(v) for v in box] if isinstance(box, list) and len(box) == 4 else None
         fix_note = str(parsed.get("fix_instruction") or "").strip()[:200]
-        return faithful, fix_note
+        if not room_ok:
+            return False, "room_swapped", fix_note, box_clean
+        if not prod_ok:
+            return False, "product_drift", fix_note, box_clean
+        return True, "", "", box_clean
     except Exception:
-        return True, ""
+        return True, "", "", None
 
 
 def _call_gemini_image_once(
@@ -873,53 +926,78 @@ def _run_process3_uncached_locked(
             "quota": get_quota_status(db_path=db_path),
         }
 
-    # STEP 4B: ZERO-NEURON GEMINI STRUCTURAL FIDELITY GATE + AUTOMATIC ERASE-THEN-INSERT RETRY
-    # Prevents "old furniture repainting" (e.g. keeping an old 4-cubby stand instead of a 3-column console).
-    fidelity_retried = False
+    # STEP 4B: ZERO-NEURON 3-IMAGE GEMINI FIDELITY & ROOM-PRESERVATION GATE + TARGETED RETRY
+    # Catches BOTH: (a) room-swapping / copying seller's sofa or walls -> auto-crops target item & re-stages in user's room;
+    #               (b) old-furniture repainting -> erases old furniture first & re-inserts exact item structure.
+    fidelity_retry_mode = ""
     primary_cost_est = max(1, int(settings["NEURONS_PER_PRIMARY_IMAGE"]))
     if (
         cf_ready
         and provider_used == "cloudflare_flux2"
-        and quota_before["neurons_remaining"] >= primary_cost_est * 3
+        and quota_before["neurons_remaining"] >= primary_cost_est * 2
     ):
-        is_faithful, fix_note = _verify_staging_fidelity_with_gemini(
+        is_faithful, failure_type, fix_note, target_box = _verify_staging_fidelity_with_gemini(
+            room_jpeg=room_jpeg,
             item_jpeg=item_jpeg,
             staged_bytes=generated_bytes,
             furniture_type_en=ftype_en,
             visual_spec_en=visual_spec_en,
         )
         if not is_faithful:
-            # Stage 1: Cleanly erase the old furniture from image 0 so FLUX.2 cannot anchor to its old compartments!
-            erase_prompt = (
-                f"In image 0, if an existing {ftype_en} is present, completely remove and erase it (its entire body, shelves, drawers, doors, "
-                "and legs), revealing clean continuous wall and floor behind it. If no existing "
-                f"{ftype_en} is present in image 0, leave image 0 completely unchanged. Keep the rest of the room, walls, floor, "
-                "lighting, wall art, surrounding furniture, and any TV cleanly intact. Photorealistic interior photo, no text."
-            )
-            cleaned_room_bytes, _, _ = _call_cloudflare_flux_single_input(
-                account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
-                api_token=settings["CLOUDFLARE_API_TOKEN"],
-                model=settings["CLOUDFLARE_IMAGE_MODEL"],
-                prompt=erase_prompt,
-                room_jpeg=room_jpeg,
-            )
-            retry_room = cleaned_room_bytes if (cleaned_room_bytes and validate_generated_image_bytes(cleaned_room_bytes)[0]) else room_jpeg
-            retry_prompt = (
-                prompt
-                + f"\nCRITICAL FIDELITY CORRECTION: {fix_note or 'Match the exact section/drawer/door count and full width of image 1 without reusing any old furniture shape.'}"
-            )
-            retry_bytes, _, _ = _call_cloudflare_flux_once(
-                account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
-                api_token=settings["CLOUDFLARE_API_TOKEN"],
-                model=settings["CLOUDFLARE_IMAGE_MODEL"],
-                prompt=retry_prompt,
-                room_jpeg=retry_room,
-                item_jpeg=item_jpeg,
-            )
-            if retry_bytes and validate_generated_image_bytes(retry_bytes)[0]:
-                generated_bytes = retry_bytes
-                retries_used += 1
-                fidelity_retried = True
+            retry_item_jpeg = _crop_item_by_box(item_jpeg, target_box) if target_box else item_jpeg
+            if failure_type == "room_swapped":
+                # Seller's room/sofa/rug leaked into output -> crop ONLY the target piece and edit user's room in place!
+                retry_prompt = (
+                    prompt
+                    + "\nCRITICAL ROOM-PRESERVATION CORRECTION: Keep image 0's exact room, walls, floor tiles, TV, and existing decor 100% UNCHANGED. "
+                    f"Insert ONLY the single isolated {ftype_en} shown in image 1. NEVER copy any sofa, rug, brick wall, or background from image 1. "
+                    + (fix_note or "")
+                )
+                retry_bytes, _, _ = _call_cloudflare_flux_once(
+                    account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
+                    api_token=settings["CLOUDFLARE_API_TOKEN"],
+                    model=settings["CLOUDFLARE_IMAGE_MODEL"],
+                    prompt=retry_prompt,
+                    room_jpeg=room_jpeg,
+                    item_jpeg=retry_item_jpeg,
+                )
+                if retry_bytes and validate_generated_image_bytes(retry_bytes)[0]:
+                    generated_bytes = retry_bytes
+                    retries_used += 1
+                    fidelity_retry_mode = "fidelity_crop_retry=true"
+            elif quota_before["neurons_remaining"] >= primary_cost_est * 3:
+                # Old furniture repainted -> cleanly erase old furniture from image 0 first, then insert exact structure!
+                erase_prompt = (
+                    f"In image 0, if an existing {ftype_en} is present, completely remove and erase it (its entire body, shelves, drawers, doors, "
+                    "and legs), revealing clean continuous wall and floor behind it. If no existing "
+                    f"{ftype_en} is present in image 0, leave image 0 completely unchanged. Keep the rest of the room, walls, floor, "
+                    "lighting, wall art, surrounding furniture, and any TV cleanly intact. Photorealistic interior photo, no text."
+                )
+                cleaned_room_bytes, _, _ = _call_cloudflare_flux_single_input(
+                    account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
+                    api_token=settings["CLOUDFLARE_API_TOKEN"],
+                    model=settings["CLOUDFLARE_IMAGE_MODEL"],
+                    prompt=erase_prompt,
+                    room_jpeg=room_jpeg,
+                )
+                retry_room = cleaned_room_bytes if (cleaned_room_bytes and validate_generated_image_bytes(cleaned_room_bytes)[0]) else room_jpeg
+                retry_prompt = (
+                    prompt
+                    + f"\nCRITICAL FIDELITY CORRECTION: {fix_note or 'Match the exact section/drawer/door count and full width of image 1 without reusing any old furniture shape.'} "
+                    "Transfer ONLY the bare furniture piece from image 1 — NEVER copy toys, speakers, rugs, sofas, or clutter from image 1."
+                )
+                retry_bytes, _, _ = _call_cloudflare_flux_once(
+                    account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
+                    api_token=settings["CLOUDFLARE_API_TOKEN"],
+                    model=settings["CLOUDFLARE_IMAGE_MODEL"],
+                    prompt=retry_prompt,
+                    room_jpeg=retry_room,
+                    item_jpeg=retry_item_jpeg,
+                )
+                if retry_bytes and validate_generated_image_bytes(retry_bytes)[0]:
+                    generated_bytes = retry_bytes
+                    retries_used += 1
+                    fidelity_retry_mode = "fidelity_erase_retry=true"
 
     # Normalize & save atomically to deterministic cache path (prevents partial/corrupt files under concurrency)
     tmp_path = out_dir / f".tmp_{uuid.uuid4().hex[:8]}_{cache_filename}"
@@ -952,7 +1030,7 @@ def _run_process3_uncached_locked(
         items_in=1,
         items_approved=1,
         duration_ms=duration_ms,
-        details=f"item_id={item_id}, file={cache_filename}" + (", fidelity_erase_retry=true" if fidelity_retried else ""),
+        details=f"item_id={item_id}, file={cache_filename}" + (f", {fidelity_retry_mode}" if fidelity_retry_mode else ""),
         db_path=db_path,
     )
 

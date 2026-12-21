@@ -1210,7 +1210,7 @@ def test_process3_gemini_fidelity_gate_triggers_erase_then_insert_retry(isolated
         patch.object(
             process3_stager,
             "_verify_staging_fidelity_with_gemini",
-            return_value=(False, "Draw all 3 wide columns with 2 stacked black drawers on both sides"),
+            return_value=(False, "product_drift", "Draw all 3 wide columns with 2 stacked black drawers on both sides", None),
         ) as m_ver,
         patch.object(
             process3_stager,
@@ -1229,6 +1229,67 @@ def test_process3_gemini_fidelity_gate_triggers_erase_then_insert_retry(isolated
     assert "CRITICAL FIDELITY CORRECTION" in prompts_seen[1]
     assert "3 wide columns" in prompts_seen[1]
     assert res["quota"]["primary_used"] == 3  # Accurately counts initial + erase + corrected pass!
+
+
+def test_process3_room_swapped_triggers_crop_retry(isolated_env, monkeypatch):
+    """When Gemini detects seller-room leakage (room_swapped), auto-crops target item and retries in user's room (2x Neurons)."""
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acc-test")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "tok-test")
+    sid = _seed_search(isolated_env["uploads"], isolated_env["db"])
+    prod_file = isolated_env["uploads"] / "prod_swap.png"
+    prod_file.write_bytes(_make_sample_image((80, 110, 150), (140, 90, 60), size=(800, 600)))
+    with db.get_conn(isolated_env["db"]) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO catalog_items (
+                search_id, source_site, title, city, listing_url, url_hash,
+                image_url, description, visual_spec_en, dimensions_text, item_condition, size_class,
+                distance_km, estimated_delivery_ils, total_cost_ils, fit_score, created_at
+            ) VALUES (?, 'למסירה', 'שולחן עץ לסלון', 'באר שבע',
+                      'https://lemesira.co.il/listings/swap-1', 'hswap1',
+                      '/media/uploads/prod_swap.png', 'שולחן עץ',
+                      'Rectangular rustic solid wood coffee table in dark brown',
+                      'רוחב 145 · עומק 70 ס"מ',
+                      'טוב', 'בינוני', 0.0, 150, 150, 88, ?)
+            """,
+            (sid, db.utc_now_iso()),
+        )
+        item_id = int(cur.lastrowid)
+
+    swapped_png = _make_sample_image((120, 120, 120), (40, 40, 40), size=(512, 384))
+    preserved_png = _make_sample_image((210, 195, 175), (90, 60, 40), size=(512, 384))
+    item_sizes_sent: list[tuple[int, int]] = []
+    prompts_seen: list[str] = []
+
+    def fake_two_img(**kw):
+        from PIL import Image
+        import io as _io
+        prompts_seen.append(kw["prompt"])
+        with Image.open(_io.BytesIO(kw["item_jpeg"])) as im:
+            item_sizes_sent.append(im.size)
+        return (swapped_png if len(prompts_seen) == 1 else preserved_png), 200, "OK"
+
+    with (
+        patch.object(process3_stager, "_call_cloudflare_flux_once", side_effect=fake_two_img) as m_two,
+        patch.object(
+            process3_stager,
+            "_verify_staging_fidelity_with_gemini",
+            return_value=(False, "room_swapped", "Keep user room unchanged and insert only the coffee table", [400, 250, 750, 750]),
+        ),
+        patch.object(process3_stager, "_call_cloudflare_flux_single_input") as m_single,
+    ):
+        res = process3_stager.run_process3_stage_item(
+            item_id, db_path=isolated_env["db"], staged_dir=isolated_env["staged"]
+        )
+
+    assert res["ok"] is True
+    assert m_single.call_count == 0
+    assert m_two.call_count == 2
+    assert item_sizes_sent[1][0] < item_sizes_sent[0][0]  # Tightly cropped!
+    assert item_sizes_sent[1][1] < item_sizes_sent[0][1]
+    assert "CRITICAL ROOM-PRESERVATION CORRECTION" in prompts_seen[1]
+    assert res["quota"]["primary_used"] == 2
+
 
 
 

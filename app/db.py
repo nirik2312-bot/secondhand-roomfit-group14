@@ -325,7 +325,13 @@ def get_daily_image_usage(
         elif "fallback" in (r["provider_used"] or "").lower():
             fallback_used += 1
         else:
-            primary_used += 3 if "fidelity_erase_retry=true" in (r["details"] or "") else 1
+            det = r["details"] or ""
+            if "fidelity_erase_retry=true" in det:
+                primary_used += 3
+            elif "fidelity_crop_retry=true" in det:
+                primary_used += 2
+            else:
+                primary_used += 1
 
     total_used = primary_used + fallback_used
     return {
