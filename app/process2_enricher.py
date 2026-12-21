@@ -7,6 +7,7 @@ import ipaddress
 import json
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -102,6 +103,7 @@ class ExtractedAttributesGate(BaseModel):
     floor_no_elevator: bool
     neighborhood: str = Field(default="", max_length=80)
     short_summary_he: str = Field(default="", max_length=240)
+    visual_spec_en: str = Field(default="", max_length=260)
     dimensions_text: str = Field(default="", max_length=140)
     estimated_dimensions_cm: str = Field(default="", max_length=120)
     pickup_details: str = Field(default="", max_length=140)
@@ -197,7 +199,7 @@ class ExtractedAttributesGate(BaseModel):
             return ""
         return s
 
-    @field_validator("short_summary_he", mode="before")
+    @field_validator("short_summary_he", "visual_spec_en", mode="before")
     @classmethod
     def clean_summary(cls, v: Any) -> str:
         return str(v or "").strip()[:240]
@@ -604,6 +606,7 @@ def verify_image_url_reachable(
     image_url: str,
     timeout: int = 8,
     cache_key: str = "",
+    upload_to_cloud: bool = True,
 ) -> tuple[bool, str, str]:
     """
     Deterministic post-scrape image gate:
@@ -655,7 +658,10 @@ def verify_image_url_reachable(
                 rgb.save(dest, format="JPEG", quality=88)
             finally:
                 rgb.close()
-        public_img_url = persist_media_file(dest, "uploads", "image/jpeg")
+        if upload_to_cloud:
+            public_img_url = persist_media_file(dest, "uploads", "image/jpeg")
+        else:
+            public_img_url = f"/media/uploads/{fname}"
         return True, "OK", public_img_url
     except Exception as exc:
         if "cdn.agora.co.il/deals_images/" in image_url.lower():
@@ -720,14 +726,29 @@ def _load_small_jpeg_b64(
                 return None
             raw = candidate.read_bytes()
         elif image_ref.startswith(("http://", "https://")):
-            parsed_ref = urlparse(image_ref)
-            if _is_internal_host(parsed_ref.hostname or ""):
-                return None
-            getter = session.get if session is not None else requests.get
-            r = getter(image_ref, headers=HTTP_HEADERS, timeout=timeout)
-            if r.status_code != 200 or not r.content or len(r.content) > 10 * 1024 * 1024:
-                return None
-            raw = r.content
+            # Fast local-disk short-circuit for our own Supabase Storage URLs (avoids ~1s HTTP round-trip!)
+            if "/uploads/" in image_ref:
+                cand_name = image_ref.split("/uploads/", 1)[1].split("?", 1)[0]
+                if cand_name and "/" not in cand_name and "\\" not in cand_name:
+                    root = UPLOADS_DIR.resolve()
+                    local_hit = (root / cand_name).resolve()
+                    if local_hit.is_relative_to(root) and local_hit.is_file():
+                        raw = local_hit.read_bytes()
+                    else:
+                        raw = b""
+                else:
+                    raw = b""
+            else:
+                raw = b""
+            if not raw:
+                parsed_ref = urlparse(image_ref)
+                if _is_internal_host(parsed_ref.hostname or ""):
+                    return None
+                getter = session.get if session is not None else requests.get
+                r = getter(image_ref, headers=HTTP_HEADERS, timeout=timeout)
+                if r.status_code != 200 or not r.content or len(r.content) > 10 * 1024 * 1024:
+                    return None
+                raw = r.content
         else:
             return None
         with Image.open(io.BytesIO(raw)) as img:
@@ -751,6 +772,7 @@ def extract_attributes_with_gemini(
     inspiration_image_ref: str = "",
     item_image_ref: str = "",
     extra_image_refs: Optional[list[str]] = None,
+    preloaded_insp_b64: Optional[str] = None,
 ) -> tuple[dict[str, Any], str]:
     """
     AI step in Process 2: extracts structured JSON fields from unstructured Hebrew listing text
@@ -767,21 +789,39 @@ def extract_attributes_with_gemini(
     model = settings["GEMINI_TEXT_MODEL"]
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
 
-    insp_b64 = _load_small_jpeg_b64(inspiration_image_ref, max_dim=512, timeout=6)
-    item_b64 = _load_small_jpeg_b64(item_image_ref, max_dim=640, timeout=6)
+    insp_b64 = (
+        preloaded_insp_b64
+        if preloaded_insp_b64 is not None
+        else _load_small_jpeg_b64(inspiration_image_ref, max_dim=512, timeout=6)
+    )
+    item_b64 = _load_small_jpeg_b64(item_image_ref, max_dim=512, timeout=6)
     loaded_extras: list[tuple[str, str]] = []
     if extra_image_refs:
-        extra_t0 = time.perf_counter()
-        sess = requests.Session()
-        try:
-            for ref in extra_image_refs[:3]:
-                if time.perf_counter() - extra_t0 > 6.0:
-                    break  # Hard 6s wall-clock cap on extra gallery downloads
-                b64 = _load_small_jpeg_b64(ref, max_dim=768, timeout=4, session=sess)
-                if b64:
-                    loaded_extras.append((ref, b64))
-        finally:
-            sess.close()
+        refs = [r for r in extra_image_refs[:3] if r]
+        if len(refs) == 1:
+            b64 = _load_small_jpeg_b64(refs[0], max_dim=512, timeout=4)
+            if b64:
+                loaded_extras.append((refs[0], b64))
+        elif len(refs) > 1:
+            # Fetch up to 3 gallery photos in parallel (3x faster than sequential) with 5s hard cap
+            results_by_idx: dict[int, tuple[str, str]] = {}
+            with ThreadPoolExecutor(max_workers=min(3, len(refs))) as epool:
+                futs = {
+                    epool.submit(_load_small_jpeg_b64, ref, max_dim=512, timeout=4): (i, ref)
+                    for i, ref in enumerate(refs)
+                }
+                try:
+                    for fut in as_completed(futs, timeout=5.0):
+                        i, ref = futs[fut]
+                        try:
+                            b64 = fut.result(timeout=0.5)
+                            if b64:
+                                results_by_idx[i] = (ref, b64)
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+            loaded_extras = [results_by_idx[i] for i in sorted(results_by_idx.keys())]
     extra_b64s = [b64 for _, b64 in loaded_extras]
 
     has_both_vision = bool(insp_b64 and item_b64)
@@ -836,6 +876,7 @@ def extract_attributes_with_gemini(
         '- "estimated_dimensions_cm": רק אם "dimensions_text" ריק וראית בבירור את הפריט בתמונת המודעה – שער את המידות החיצוניות הסבירות שלו בס"מ לפי עוגנים חזותיים בצילום (מרצפות 30–60 ס"מ, משקוף דלת ~200x80 ס"מ, שקע קיר, רהיטים סמוכים או מספר מושבים/דלתות/מגירות), בפורמט מדויק "רוחב X · עומק Y · גובה Z ס\\"מ" (או "רוחב X · גובה Y ס\\"מ" לתמונה/מראה/טלוויזיה). אם כבר יש מידות ב-"dimensions_text" או שלא ניתן להעריך מהתמונה – החזר מחרוזת ריקה\n'
         '- "pickup_details": פרטי איסוף חשובים אם מופיעים בטקסט או בתמונות (קומה, יש/ללא מעלית, נדרש/ללא פירוק) בפורמט קצר למשל "קומה 3 · יש מעלית · ללא פירוק"; אחרת מחרוזת ריקה\n'
         '- "short_summary_he": תיאור נקי, מסודר ומועיל בעברית עד 210 תווים שמרכז את כל המידע החשוב מהטקסט ומהתמונות: מותג/דגם, מידות מסודרות, תכונות מיוחדות (לא חכמה / נפתחת למיטה / ארגז מצעים / מדפים), אביזרים נלווים (שלט, מתקן תלייה, מזרן) ופגמים אם יש. אל תכתוב משפטים ריקים כמו "למסירה בחינם בעיר X" או "פרטים נוספים בתמונות" – שלוף וכתוב את הפרטים עצמם!\n'
+        '- "visual_spec_en": concise 1-sentence ENGLISH structural description (max 220 chars) of the exact physical geometry seen in the listing photo for image-generation fidelity: exact count of columns/drawers/doors/open shelves/compartments/seats, base/legs style, proportions (wide/low/tall/narrow), material, and colors (e.g. "long low white-frame TV console with 3 wide columns: 2 stacked black drawers on left, open white upper shelf over 1 wide black drawer in center, 2 stacked black drawers on right, flush plinth base"). Empty string if no photo.\n'
         f"{vision_instructions}\n"
         f"סוג מבוקש: {furniture_type}\n"
         f"כותרת: {title}\n"
@@ -872,24 +913,35 @@ def extract_attributes_with_gemini(
                 if resp.status_code != 200:
                     return None, f"fallback_http_{resp.status_code}"
                 data = resp.json()
-                text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                text = next((str(p["text"]).strip() for p in parts if isinstance(p, dict) and p.get("text")), "")
+                if not text:
+                    last_err = "fallback_empty_text"
+                    break
                 if text.startswith("```"):
                     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
+                if not text.startswith(("{", "[")) and "{" in text and "}" in text:
+                    text = text[text.find("{") : text.rfind("}") + 1]
                 parsed = json.loads(text)
                 if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
                     parsed = parsed[0]
                 if not isinstance(parsed, dict):
                     return None, "fallback_non_dict"
                 return parsed, "ok"
+            except requests.Timeout:
+                last_err = "fallback_timeout"
+                if attempt == 0:
+                    continue
+                break
             except Exception:
                 last_err = "fallback_parse_error"
                 break
         return None, last_err
 
-    parsed, err_code = _invoke_gemini(full_parts, 18 if extra_b64s else 15)
+    parsed, err_code = _invoke_gemini(full_parts, 24 if extra_b64s else 20)
     # Graceful degradation: if multi-image payload failed (non-429), retry cleanly with primary image(s) only!
     if parsed is None and extra_b64s and err_code != "fallback_http_429":
-        parsed, err_code = _invoke_gemini(base_parts, 14)
+        parsed, err_code = _invoke_gemini(base_parts, 18)
 
     if parsed is None:
         return _deterministic_heuristic_extract(title, description, furniture_type), err_code
@@ -939,51 +991,25 @@ def run_process2_enrich(
     quarantined_count = 0
     providers_seen: set[str] = set()
     budget_stopped = False
+    state_lock = threading.Lock()
+    processed_count = 0
 
     batch_matches = payload.matches[: max(1, int(max_items))]
     total_batch = len(batch_matches)
     if progress_cb:
         progress_cb(0, total_batch, 0)
 
-    # Pre-fetch listing pages concurrently (I/O-bound) before sequential Gemini pacing
-    # Cuts 20-item full-site scrape latency by ~2-3x without spiking Gemini 15 RPM rate limit!
-    prefetched_pages: dict[str, dict[str, Any]] = {}
-    if not skip_network_fetch and len(batch_matches) > 1:
-        urls_to_prefetch: list[str] = []
-        seen_pf: set[str] = set()
-        for cand in batch_matches:
-            if not is_allowed_listing_url(cand.listing_url):
-                continue
-            cu = canonicalize_listing_url(cand.listing_url)
-            if cu not in seen_pf:
-                seen_pf.add(cu)
-                urls_to_prefetch.append(cand.listing_url)
-        if urls_to_prefetch:
-            pf_t0 = time.perf_counter()
-            with ThreadPoolExecutor(max_workers=min(4, len(urls_to_prefetch))) as pool:
-                fut_map = {pool.submit(fetch_listing_page_details, u, 7): u for u in urls_to_prefetch}
-                try:
-                    for fut in as_completed(fut_map, timeout=18.0):
-                        u = fut_map[fut]
-                        try:
-                            prefetched_pages[u] = fut.result(timeout=1.0)
-                        except Exception:
-                            pass
-                        if (time.perf_counter() - pf_t0) > 18.0:
-                            break
-                except Exception:
-                    pass
+    # Preload the user's inspiration photo ONCE per batch instead of downloading it N times
+    insp_ref = "" if skip_network_fetch else (search_row.get("inspiration_image_path") or "").strip()
+    preloaded_insp_b64 = _load_small_jpeg_b64(insp_ref, max_dim=512, timeout=6) if insp_ref else ""
+
+    # Phase A (fast deterministic sequential pass): save raw_matches, run Gate 1 (Domain) & Gate 2 (Dedup)
+    pending_work: list[tuple[int, RawMatchInput, str]] = []
+    seen_hashes_in_batch: set[str] = set()
 
     for idx, m in enumerate(batch_matches):
-        if progress_cb and idx > 0:
-            progress_cb(idx, total_batch, len(approved_items))
-        # Wall-clock guard per batch (70s for sync Make webhooks, up to 240s for async background full-site scans)
-        if idx > 0 and (time.perf_counter() - t0) > time_budget_s:
-            budget_stopped = True
-            break
         url_hash = sha256_text(canonicalize_listing_url(m.listing_url))
 
-        # Save raw record
         with get_conn(db_path) as conn:
             conn.execute(
                 """
@@ -1018,14 +1044,20 @@ def run_process2_enrich(
                 db_path=db_path,
             )
             quarantined_count += 1
+            processed_count += 1
             continue
 
-        # GATE 2: Deterministic Deduplication Check (SHA-256)
-        with get_conn(db_path) as conn:
-            dup = conn.execute(
-                "SELECT id FROM catalog_items WHERE search_id = ? AND url_hash = ?",
-                (payload.search_id, url_hash),
-            ).fetchone()
+        # GATE 2: Deterministic Deduplication Check (SHA-256 against DB & within current batch)
+        if url_hash in seen_hashes_in_batch:
+            dup = True
+        else:
+            with get_conn(db_path) as conn:
+                dup = bool(
+                    conn.execute(
+                        "SELECT id FROM catalog_items WHERE search_id = ? AND url_hash = ?",
+                        (payload.search_id, url_hash),
+                    ).fetchone()
+                )
         if dup:
             add_quarantine(
                 search_id=payload.search_id,
@@ -1038,265 +1070,332 @@ def run_process2_enrich(
                 db_path=db_path,
             )
             quarantined_count += 1
+            processed_count += 1
             continue
 
-        # Always deep-fetch the listing page (when network is enabled) so we get extra gallery photos,
-        # full description & authoritative listing city even if Make pre-supplied a short snippet.
-        image_url = (m.image_url or "").strip()
-        description = (m.description or "").strip()
-        extra_image_urls: list[str] = []
-        page_city = ""
-        if not skip_network_fetch:
-            page_info = prefetched_pages.get(m.listing_url)
-            if page_info is None:
+        seen_hashes_in_batch.add(url_hash)
+        pending_work.append((idx, m, url_hash))
+
+    if progress_cb and processed_count > 0:
+        progress_cb(processed_count, total_batch, 0)
+
+    def _enrich_single_candidate(work_pos: int, m: RawMatchInput, url_hash: str) -> None:
+        nonlocal quarantined_count, processed_count, budget_stopped
+
+        # Wall-clock guard per batch
+        if work_pos > 0 and (time.perf_counter() - t0) > time_budget_s:
+            with state_lock:
+                budget_stopped = True
+            return
+
+        # Gentle pacing on very large batches (after first 12 burst items) to stay under Gemini 15 RPM
+        if not skip_network_fetch and work_pos >= 12:
+            time.sleep(1.2)
+
+        try:
+            image_url = (m.image_url or "").strip()
+            description = (m.description or "").strip()
+            extra_image_urls: list[str] = []
+            page_city = ""
+            if not skip_network_fetch:
                 page_info = fetch_listing_page_details(m.listing_url)
-            if page_info.get("ok"):
-                image_url = image_url or page_info.get("image_url", "")
-                if len(page_info.get("description", "")) > len(description):
-                    description = page_info["description"]
-                extra_image_urls = page_info.get("extra_image_urls", [])
-                page_city = page_info.get("page_city", "")
+                if page_info.get("ok"):
+                    image_url = image_url or page_info.get("image_url", "")
+                    if len(page_info.get("description", "")) > len(description):
+                        description = page_info["description"]
+                    extra_image_urls = page_info.get("extra_image_urls", [])
+                    page_city = page_info.get("page_city", "")
 
-        # GATE 2B: Deterministic Sold / Already Given Away Listing Gate
-        if is_listing_sold_or_inactive(m.title, description):
-            add_quarantine(
-                search_id=payload.search_id,
-                process_name="Process2_Enricher",
-                source_site=m.source_site,
-                listing_url=m.listing_url,
-                title=m.title,
-                rejection_reason="LISTING_ALREADY_GIVEN_AWAY",
-                raw_payload=m.model_dump(),
-                db_path=db_path,
-            )
-            quarantined_count += 1
-            continue
-
-        # GATE 3: Image URL Reachability & Local Cache Gate
-        if skip_network_fetch:
-            img_ok = bool(image_url)
-            img_reason = "OK" if img_ok else "MISSING_IMAGE_URL"
-            resolved_img_url = image_url
-        else:
-            img_ok, img_reason, resolved_img_url = verify_image_url_reachable(image_url, cache_key=url_hash)
-            if img_ok:
-                image_url = resolved_img_url
-
-        if not img_ok:
-            add_quarantine(
-                search_id=payload.search_id,
-                process_name="Process2_Enricher",
-                source_site=m.source_site,
-                listing_url=m.listing_url,
-                title=m.title,
-                rejection_reason=f"INVALID_IMAGE:{img_reason}",
-                raw_payload={**m.model_dump(), "image_url": image_url},
-                db_path=db_path,
-            )
-            quarantined_count += 1
-            continue
-
-        # GATE 4: City Normalization Gate (authoritative page city beats listing-grid guess!)
-        norm_city = normalize_city(page_city) or normalize_city(m.raw_city) or normalize_city(description)
-        if not norm_city:
-            add_quarantine(
-                search_id=payload.search_id,
-                process_name="Process2_Enricher",
-                source_site=m.source_site,
-                listing_url=m.listing_url,
-                title=m.title,
-                rejection_reason=f"UNRECOGNIZED_CITY:{m.raw_city}",
-                raw_payload=m.model_dump(),
-                db_path=db_path,
-            )
-            quarantined_count += 1
-            continue
-
-        # AI STEP: Extract unstructured attributes + OCR extra gallery photos + visual category/style check
-        raw_attrs, provider_label = extract_attributes_with_gemini(
-            title=m.title,
-            description=description,
-            furniture_type=furniture_type,
-            inspiration_image_ref="" if skip_network_fetch else search_row.get("inspiration_image_path", ""),
-            item_image_ref="" if skip_network_fetch else image_url,
-            extra_image_refs=[] if skip_network_fetch else extra_image_urls,
-        )
-        providers_seen.add(provider_label)
-
-        # GATE 5: Strict Pydantic Post-Model Validation Gate
-        try:
-            validated_attrs = ExtractedAttributesGate.model_validate(raw_attrs)
-        except ValidationError as exc:
-            add_quarantine(
-                search_id=payload.search_id,
-                process_name="Process2_Enricher",
-                source_site=m.source_site,
-                listing_url=m.listing_url,
-                title=m.title,
-                rejection_reason=f"POST_MODEL_SCHEMA_FAIL:{exc.errors()[0]['msg']}",
-                raw_payload=raw_attrs,
-                db_path=db_path,
-            )
-            quarantined_count += 1
-            continue
-
-        # GATE 5B: Deterministic Category Relevance Gate (blocks cross-category mismatches like bookshelf-desk in coffee-table search)
-        if not validated_attrs.category_match:
-            add_quarantine(
-                search_id=payload.search_id,
-                process_name="Process2_Enricher",
-                source_site=m.source_site,
-                listing_url=m.listing_url,
-                title=m.title,
-                rejection_reason=f"CATEGORY_MISMATCH:not_{furniture_type}",
-                raw_payload=raw_attrs,
-                db_path=db_path,
-            )
-            quarantined_count += 1
-            continue
-
-        # GATE 5C: Deterministic Best-Photo Upgrade Gate
-        # If Gemini Vision identified a more flattering exterior photo among the listing's gallery images,
-        # verify & persist it cleanly; on any error keep the verified original photo untouched.
-        best_photo_url = str(raw_attrs.get("_best_photo_url") or "").strip() if isinstance(raw_attrs, dict) else ""
-        if best_photo_url and not skip_network_fetch:
-            best_ok, _, resolved_best_url = verify_image_url_reachable(best_photo_url, cache_key=f"{url_hash}_best")
-            if best_ok and resolved_best_url:
-                image_url = resolved_best_url
-
-        effective_style_match = (
-            validated_attrs.visual_style_match
-            if validated_attrs.visual_style_match != "לא צוין"
-            else m.style_match_level
-        )
-        eff_color = "" if validated_attrs.color_match == "לא צוין" else validated_attrs.color_match
-        eff_shape = "" if validated_attrs.shape_match == "לא צוין" else validated_attrs.shape_match
-        eff_mat = "" if validated_attrs.material_style_match == "לא צוין" else validated_attrs.material_style_match
-
-        # Zero-loss smart merge for dimensions & pickup specs:
-        # 1. Prefer verified seller/OCR dimensions (ignoring any accidental AI estimate tag inside dimensions_text)
-        # 2. If seller provided NO dimensions at all AND Gemini Vision inspected the photo, apply bounded visual estimate
-        det_dims, det_pickup = extract_structured_specs(m.title, description)
-        raw_ai_dims = (validated_attrs.dimensions_text or "").strip()
-        ai_dims = "" if is_estimated_dimensions(raw_ai_dims) else raw_ai_dims
-        ai_pickup = (validated_attrs.pickup_details or "").strip()
-        ai_num_cnt = len(re.findall(r"\d+", ai_dims))
-        det_num_cnt = len(re.findall(r"\d+", det_dims))
-        verified_dims = ai_dims if (ai_dims and ai_num_cnt >= det_num_cnt) else (det_dims or ai_dims)
-        if verified_dims:
-            final_dims = verified_dims
-        elif provider_label == "gemini_vision":
-            est_candidate = validated_attrs.estimated_dimensions_cm or (raw_ai_dims if is_estimated_dimensions(raw_ai_dims) else "")
-            final_dims = sanitize_estimated_dimensions(est_candidate, furniture_type)
-        else:
-            final_dims = ""
-        final_pickup = ai_pickup if (ai_pickup and len(ai_pickup) >= len(det_pickup)) else (det_pickup or ai_pickup)
-
-        # PURE DETERMINISTIC CORE (ZERO AI): Distance, Delivery Cost, Pure Visual Fit Score
-        dist_km = haversine_km(user_city, norm_city)
-        if dist_km is None:
-            dist_km = 999.0
-
-        est_delivery = estimate_delivery_cost_ils(
-            distance_km=dist_km,
-            size_class=validated_attrs.size_class,
-            floor_no_elevator=validated_attrs.floor_no_elevator,
-        )
-        total_cost = int(m.price_ils + est_delivery)
-        has_insp = bool((search_row.get("inspiration_image_path") or "").strip())
-        fit_score = calculate_fit_score(
-            style_match_level=effective_style_match,
-            item_condition=validated_attrs.item_condition,
-            has_valid_image=True,
-            color_match=eff_color,
-            shape_match=eff_shape,
-            material_style_match=eff_mat,
-            has_inspiration=has_insp,
-            has_dimensions=has_verified_dimensions(final_dims),
-            description_len=len(description),
-        )
-
-        # Infer canonical source_site from listing_url if Make left it generic
-        eff_source_site = m.source_site
-        low_url = m.listing_url.lower()
-        if "lemesira.co.il" in low_url or "lamesira.co.il" in low_url:
-            eff_source_site = "למסירה"
-        elif "agora.co.il" in low_url:
-            eff_source_site = "אגורה"
-
-        # Persist verified catalog item (guard against concurrent duplicate webhook races)
-        try:
-            with get_conn(db_path) as conn:
-                cur = conn.execute(
-                    """
-                    INSERT INTO catalog_items (
-                        search_id, source_site, title, city, neighborhood,
-                        listing_url, url_hash, image_url, description, short_summary_he,
-                        dimensions_text, pickup_details,
-                        item_condition, size_class, floor_no_elevator, style_match_level,
-                        color_match, shape_match, material_style_match,
-                        price_ils, distance_km, estimated_delivery_ils, total_cost_ils,
-                        fit_score, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        payload.search_id,
-                        eff_source_site,
-                        m.title,
-                        norm_city,
-                        validated_attrs.neighborhood,
-                        m.listing_url,
-                        url_hash,
-                        image_url,
-                        description,
-                        validated_attrs.short_summary_he or m.title,
-                        final_dims,
-                        final_pickup,
-                        validated_attrs.item_condition,
-                        validated_attrs.size_class,
-                        1 if validated_attrs.floor_no_elevator else 0,
-                        effective_style_match,
-                        eff_color,
-                        eff_shape,
-                        eff_mat,
-                        m.price_ils,
-                        dist_km,
-                        est_delivery,
-                        total_cost,
-                        fit_score,
-                        utc_now_iso(),
-                    ),
+            # GATE 2B: Deterministic Sold / Already Given Away Listing Gate
+            if is_listing_sold_or_inactive(m.title, description):
+                add_quarantine(
+                    search_id=payload.search_id,
+                    process_name="Process2_Enricher",
+                    source_site=m.source_site,
+                    listing_url=m.listing_url,
+                    title=m.title,
+                    rejection_reason="LISTING_ALREADY_GIVEN_AWAY",
+                    raw_payload=m.model_dump(),
+                    db_path=db_path,
                 )
-                item_id = int(cur.lastrowid)
-        except sqlite3.IntegrityError:
-            add_quarantine(
-                search_id=payload.search_id,
-                process_name="Process2_Enricher",
-                source_site=eff_source_site,
-                listing_url=m.listing_url,
-                title=m.title,
-                rejection_reason="DUPLICATE_LISTING_SHA256",
-                raw_payload=m.model_dump(),
-                db_path=db_path,
-            )
-            quarantined_count += 1
-            continue
+                with state_lock:
+                    quarantined_count += 1
+                return
 
-        approved_items.append(
-            {
-                "id": item_id,
+            # GATE 3: Image URL Reachability & Local Disk Cache Gate (defer cloud upload until approved!)
+            if skip_network_fetch:
+                img_ok = bool(image_url)
+                img_reason = "OK" if img_ok else "MISSING_IMAGE_URL"
+                resolved_img_url = image_url
+            else:
+                img_ok, img_reason, resolved_img_url = verify_image_url_reachable(
+                    image_url,
+                    cache_key=url_hash,
+                    upload_to_cloud=False,
+                )
+                if img_ok:
+                    image_url = resolved_img_url
+
+            if not img_ok:
+                add_quarantine(
+                    search_id=payload.search_id,
+                    process_name="Process2_Enricher",
+                    source_site=m.source_site,
+                    listing_url=m.listing_url,
+                    title=m.title,
+                    rejection_reason=f"INVALID_IMAGE:{img_reason}",
+                    raw_payload={**m.model_dump(), "image_url": image_url},
+                    db_path=db_path,
+                )
+                with state_lock:
+                    quarantined_count += 1
+                return
+
+            # GATE 4: City Normalization Gate (authoritative page city beats listing-grid guess!)
+            norm_city = normalize_city(page_city) or normalize_city(m.raw_city) or normalize_city(description)
+            if not norm_city:
+                add_quarantine(
+                    search_id=payload.search_id,
+                    process_name="Process2_Enricher",
+                    source_site=m.source_site,
+                    listing_url=m.listing_url,
+                    title=m.title,
+                    rejection_reason=f"UNRECOGNIZED_CITY:{m.raw_city}",
+                    raw_payload=m.model_dump(),
+                    db_path=db_path,
+                )
+                with state_lock:
+                    quarantined_count += 1
+                return
+
+            # AI STEP: Extract unstructured attributes + OCR extra gallery photos + visual category/style check
+            ai_kwargs: dict[str, Any] = {
                 "title": m.title,
-                "source_site": eff_source_site,
-                "city": norm_city,
-                "distance_km": dist_km,
-                "estimated_delivery_ils": est_delivery,
-                "total_cost_ils": total_cost,
-                "fit_score": fit_score,
+                "description": description,
+                "furniture_type": furniture_type,
+                "inspiration_image_ref": insp_ref,
+                "item_image_ref": "" if skip_network_fetch else image_url,
+                "extra_image_refs": [] if skip_network_fetch else extra_image_urls,
             }
-        )
-        # Periodic cloud persistence checkpoint on large full-site scans
-        if db_path is None and len(approved_items) % 10 == 0:
-            backup_db_to_cloud()
+            if preloaded_insp_b64:
+                ai_kwargs["preloaded_insp_b64"] = preloaded_insp_b64
+            raw_attrs, provider_label = extract_attributes_with_gemini(**ai_kwargs)
+            with state_lock:
+                providers_seen.add(provider_label)
+
+            # GATE 5: Strict Pydantic Post-Model Validation Gate
+            try:
+                validated_attrs = ExtractedAttributesGate.model_validate(raw_attrs)
+            except ValidationError as exc:
+                add_quarantine(
+                    search_id=payload.search_id,
+                    process_name="Process2_Enricher",
+                    source_site=m.source_site,
+                    listing_url=m.listing_url,
+                    title=m.title,
+                    rejection_reason=f"POST_MODEL_SCHEMA_FAIL:{exc.errors()[0]['msg']}",
+                    raw_payload=raw_attrs,
+                    db_path=db_path,
+                )
+                with state_lock:
+                    quarantined_count += 1
+                return
+
+            # GATE 5B: Deterministic Category Relevance Gate
+            if not validated_attrs.category_match:
+                add_quarantine(
+                    search_id=payload.search_id,
+                    process_name="Process2_Enricher",
+                    source_site=m.source_site,
+                    listing_url=m.listing_url,
+                    title=m.title,
+                    rejection_reason=f"CATEGORY_MISMATCH:not_{furniture_type}",
+                    raw_payload=raw_attrs,
+                    db_path=db_path,
+                )
+                with state_lock:
+                    quarantined_count += 1
+                return
+
+            # GATE 5C: Deterministic Best-Photo Upgrade + Single Final Cloud Upload (approved items only!)
+            best_photo_url = str(raw_attrs.get("_best_photo_url") or "").strip() if isinstance(raw_attrs, dict) else ""
+            uploaded_final = False
+            if best_photo_url and not skip_network_fetch:
+                best_ok, _, resolved_best_url = verify_image_url_reachable(
+                    best_photo_url,
+                    cache_key=f"{url_hash}_best",
+                    upload_to_cloud=True,
+                )
+                if best_ok and resolved_best_url:
+                    image_url = resolved_best_url
+                    uploaded_final = True
+            if not uploaded_final and not skip_network_fetch and image_url.startswith("/media/uploads/"):
+                from app.config import UPLOADS_DIR
+
+                local_fname = image_url.split("/media/uploads/", 1)[1]
+                local_img_path = UPLOADS_DIR / local_fname
+                if local_img_path.exists():
+                    image_url = persist_media_file(local_img_path, "uploads", "image/jpeg")
+
+            effective_style_match = (
+                validated_attrs.visual_style_match
+                if validated_attrs.visual_style_match != "לא צוין"
+                else m.style_match_level
+            )
+            eff_color = "" if validated_attrs.color_match == "לא צוין" else validated_attrs.color_match
+            eff_shape = "" if validated_attrs.shape_match == "לא צוין" else validated_attrs.shape_match
+            eff_mat = "" if validated_attrs.material_style_match == "לא צוין" else validated_attrs.material_style_match
+
+            # Zero-loss smart merge for dimensions & pickup specs
+            det_dims, det_pickup = extract_structured_specs(m.title, description)
+            raw_ai_dims = (validated_attrs.dimensions_text or "").strip()
+            ai_dims = "" if is_estimated_dimensions(raw_ai_dims) else raw_ai_dims
+            ai_pickup = (validated_attrs.pickup_details or "").strip()
+            ai_num_cnt = len(re.findall(r"\d+", ai_dims))
+            det_num_cnt = len(re.findall(r"\d+", det_dims))
+            verified_dims = ai_dims if (ai_dims and ai_num_cnt >= det_num_cnt) else (det_dims or ai_dims)
+            if verified_dims:
+                final_dims = verified_dims
+            elif provider_label == "gemini_vision":
+                est_candidate = validated_attrs.estimated_dimensions_cm or (
+                    raw_ai_dims if is_estimated_dimensions(raw_ai_dims) else ""
+                )
+                final_dims = sanitize_estimated_dimensions(est_candidate, furniture_type)
+            else:
+                final_dims = ""
+            final_pickup = ai_pickup if (ai_pickup and len(ai_pickup) >= len(det_pickup)) else (det_pickup or ai_pickup)
+
+            # PURE DETERMINISTIC CORE (ZERO AI): Distance, Delivery Cost, Pure Visual Fit Score
+            dist_km = haversine_km(user_city, norm_city)
+            if dist_km is None:
+                dist_km = 999.0
+
+            est_delivery = estimate_delivery_cost_ils(
+                distance_km=dist_km,
+                size_class=validated_attrs.size_class,
+                floor_no_elevator=validated_attrs.floor_no_elevator,
+            )
+            total_cost = int(m.price_ils + est_delivery)
+            has_insp = bool((search_row.get("inspiration_image_path") or "").strip())
+            fit_score = calculate_fit_score(
+                style_match_level=effective_style_match,
+                item_condition=validated_attrs.item_condition,
+                has_valid_image=True,
+                color_match=eff_color,
+                shape_match=eff_shape,
+                material_style_match=eff_mat,
+                has_inspiration=has_insp,
+                has_dimensions=has_verified_dimensions(final_dims),
+                description_len=len(description),
+            )
+
+            eff_source_site = m.source_site
+            low_url = m.listing_url.lower()
+            if "lemesira.co.il" in low_url or "lamesira.co.il" in low_url:
+                eff_source_site = "למסירה"
+            elif "agora.co.il" in low_url:
+                eff_source_site = "אגורה"
+
+            try:
+                with get_conn(db_path) as conn:
+                    cur = conn.execute(
+                        """
+                        INSERT INTO catalog_items (
+                            search_id, source_site, title, city, neighborhood,
+                            listing_url, url_hash, image_url, description, short_summary_he,
+                            visual_spec_en, dimensions_text, pickup_details,
+                            item_condition, size_class, floor_no_elevator, style_match_level,
+                            color_match, shape_match, material_style_match,
+                            price_ils, distance_km, estimated_delivery_ils, total_cost_ils,
+                            fit_score, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            payload.search_id,
+                            eff_source_site,
+                            m.title,
+                            norm_city,
+                            validated_attrs.neighborhood,
+                            m.listing_url,
+                            url_hash,
+                            image_url,
+                            description,
+                            validated_attrs.short_summary_he or m.title,
+                            validated_attrs.visual_spec_en,
+                            final_dims,
+                            final_pickup,
+                            validated_attrs.item_condition,
+                            validated_attrs.size_class,
+                            1 if validated_attrs.floor_no_elevator else 0,
+                            effective_style_match,
+                            eff_color,
+                            eff_shape,
+                            eff_mat,
+                            m.price_ils,
+                            dist_km,
+                            est_delivery,
+                            total_cost,
+                            fit_score,
+                            utc_now_iso(),
+                        ),
+                    )
+                    item_id = int(cur.lastrowid)
+            except sqlite3.IntegrityError:
+                add_quarantine(
+                    search_id=payload.search_id,
+                    process_name="Process2_Enricher",
+                    source_site=eff_source_site,
+                    listing_url=m.listing_url,
+                    title=m.title,
+                    rejection_reason="DUPLICATE_LISTING_SHA256",
+                    raw_payload=m.model_dump(),
+                    db_path=db_path,
+                )
+                with state_lock:
+                    quarantined_count += 1
+                return
+
+            should_checkpoint = False
+            with state_lock:
+                approved_items.append(
+                    {
+                        "id": item_id,
+                        "title": m.title,
+                        "source_site": eff_source_site,
+                        "city": norm_city,
+                        "distance_km": dist_km,
+                        "estimated_delivery_ils": est_delivery,
+                        "total_cost_ils": total_cost,
+                        "fit_score": fit_score,
+                    }
+                )
+                should_checkpoint = db_path is None and len(approved_items) % 10 == 0
+            if should_checkpoint:
+                backup_db_to_cloud()
+        finally:
+            with state_lock:
+                processed_count += 1
+                p_now = processed_count
+                a_now = len(approved_items)
+            if progress_cb:
+                progress_cb(p_now, total_batch, a_now)
+
+    # Phase B: 3-way parallel enrichment for live multi-item runs (~4-5x faster!);
+    # strict sequential order when skip_network_fetch=True or single item (deterministic offline tests).
+    if skip_network_fetch or len(pending_work) <= 1:
+        for work_pos, (_, m, url_hash) in enumerate(pending_work):
+            _enrich_single_candidate(work_pos, m, url_hash)
+    else:
+        with ThreadPoolExecutor(max_workers=min(3, len(pending_work))) as pool:
+            futs = [
+                pool.submit(_enrich_single_candidate, work_pos, m, url_hash)
+                for work_pos, (_, m, url_hash) in enumerate(pending_work)
+            ]
+            for fut in as_completed(futs):
+                try:
+                    fut.result()
+                except Exception:
+                    pass
 
     if progress_cb:
         progress_cb(total_batch, total_batch, len(approved_items))

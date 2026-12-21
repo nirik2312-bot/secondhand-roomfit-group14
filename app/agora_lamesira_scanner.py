@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import re
 import time
 from urllib.parse import quote, urljoin
@@ -389,8 +390,11 @@ def run_local_live_scan_with_diagnostics(
     city: str,
     limit_per_site: int = 40,
 ) -> tuple[list[RawMatchInput], str]:
-    a_items, a_stat = scan_agora_live_with_status(furniture_type, city, limit=limit_per_site)
-    l_items, l_stat = scan_lamesira_live_with_status(furniture_type, city, limit=limit_per_site)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_a = pool.submit(scan_agora_live_with_status, furniture_type, city, limit_per_site)
+        fut_l = pool.submit(scan_lamesira_live_with_status, furniture_type, city, limit_per_site)
+        a_items, a_stat = fut_a.result()
+        l_items, l_stat = fut_l.result()
     combined = a_items + l_items
 
     # Prioritize nearest cities first so the user sees local items streaming into the Gallery within seconds!

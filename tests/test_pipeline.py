@@ -1133,6 +1133,13 @@ def test_head_health_custom_placement_hint_and_parallel_prefetch(isolated_env):
     assert r_hint1["staged_image_url"] != r_def["staged_image_url"]
     assert r_hint2["staged_image_url"] == r_hint1["staged_image_url"]
     assert len(prompts_seen) == 2
+    # Viewing without a new hint after custom hint MUST still hit Cache (never overwrite custom staging!)
+    with patch.object(process3_stager, "_call_cloudflare_flux_once") as m_no_overwrite:
+        r_view = process3_stager.run_process3_stage_item(
+            item_id, db_path=isolated_env["db"], staged_dir=isolated_env["staged"]
+        )
+    assert m_no_overwrite.call_count == 0
+    assert r_view["ok"] is True and r_view["cache_hit"] is True
     assert "USER PLACEMENT PREFERENCE" not in prompts_seen[0]
     assert "ליד החלון השמאלי" in prompts_seen[1]
 
@@ -1164,5 +1171,64 @@ def test_head_health_custom_placement_hint_and_parallel_prefetch(isolated_env):
         )
     assert pf_res["items_approved"] == 2
     assert len(prefetch_calls) == 2  # Each URL fetched ONCE (via parallel prefetch), never duplicated!
+
+
+def test_process3_gemini_fidelity_gate_triggers_erase_then_insert_retry(isolated_env):
+    sid = _seed_search(isolated_env["uploads"], isolated_env["db"])
+    prod_img = isolated_env["uploads"] / "prod_fid.png"
+    prod_img.write_bytes(_make_sample_image())
+
+    with db.get_conn(isolated_env["db"]) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO catalog_items (
+                search_id, source_site, title, city, listing_url, url_hash,
+                image_url, description, visual_spec_en, dimensions_text, item_condition, size_class,
+                distance_km, estimated_delivery_ils, total_cost_ils, fit_score, created_at
+            ) VALUES (?, 'למסירה', 'מזנון רחב', 'באר שבע',
+                      'https://lemesira.co.il/listings/fid-1', 'hfid1',
+                      '/media/uploads/prod_fid.png', 'מזנון 3 טורים',
+                      'Long 3-column white-and-black TV console with 2 stacked black drawers on each side',
+                      'רוחב ~240 · עומק ~45 · גובה ~50 ס"מ (הערכה חזותית)',
+                      'כמו חדש', 'גדול', 0.0, 250, 250, 90, ?)
+            """,
+            (sid, db.utc_now_iso()),
+        )
+        item_id = int(cur.lastrowid)
+
+    first_bad_png = _make_sample_image((10, 20, 30), (200, 200, 200), size=(512, 384))
+    erased_room_png = _make_sample_image((180, 170, 160), (210, 200, 190), size=(512, 384))
+    corrected_png = _make_sample_image((50, 150, 220), (240, 190, 90), size=(512, 384))
+    prompts_seen: list[str] = []
+
+    def fake_two_img(**kw):
+        prompts_seen.append(kw["prompt"])
+        return (first_bad_png if len(prompts_seen) == 1 else corrected_png), 200, "OK"
+
+    with (
+        patch.object(process3_stager, "_call_cloudflare_flux_once", side_effect=fake_two_img) as m_two,
+        patch.object(
+            process3_stager,
+            "_verify_staging_fidelity_with_gemini",
+            return_value=(False, "Draw all 3 wide columns with 2 stacked black drawers on both sides"),
+        ) as m_ver,
+        patch.object(
+            process3_stager,
+            "_call_cloudflare_flux_single_input",
+            return_value=(erased_room_png, 200, "OK"),
+        ) as m_erase,
+    ):
+        res = process3_stager.run_process3_stage_item(
+            item_id, db_path=isolated_env["db"], staged_dir=isolated_env["staged"]
+        )
+
+    assert res["ok"] is True
+    assert m_ver.call_count == 1
+    assert m_erase.call_count == 1
+    assert m_two.call_count == 2
+    assert "CRITICAL FIDELITY CORRECTION" in prompts_seen[1]
+    assert "3 wide columns" in prompts_seen[1]
+    assert res["quota"]["primary_used"] == 3  # Accurately counts initial + erase + corrected pass!
+
 
 

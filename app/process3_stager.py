@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import io
 import ipaddress
+import json
+import re
 import threading
 import time
 import uuid
@@ -43,6 +45,63 @@ from app.mailer import notify_quota_warning
 
 TRANSIENT_HTTP_CODES = {408, 429, 500, 502, 503, 504}
 BACKOFF_SECONDS = (2, 5)  # 3 total attempts: attempt 1 -> wait 2s -> attempt 2 -> wait 5s -> attempt 3
+
+FURNITURE_TYPE_EN: dict[str, str] = {
+    "ספה": "sofa / couch",
+    "כורסה": "armchair",
+    "שולחן סלון": "coffee table",
+    "שולחן כתיבה": "desk",
+    "שולחן אוכל": "dining table",
+    "כיסא מחשב": "office desk chair",
+    "כיסאות": "chairs",
+    "כיסאות בר": "bar stools",
+    "מיטה": "bed",
+    "שידת לילה": "nightstand / bedside table",
+    "ארון": "wardrobe / tall cabinet",
+    "שידה / קומודה": "sideboard / credenza / dresser / TV console",
+    "ספרייה / מדפים": "bookcase / shelving unit",
+    "מזנון": "TV console / media credenza",
+    "ארון נעליים / מתלה": "shoe cabinet / coat rack",
+    "שטיח": "area rug",
+    "מראה": "wall mirror",
+    "מנורה / גוף תאורה": "lamp / light fixture",
+    "הדום / פוף": "ottoman / pouf",
+    "תמונה / ציור לקיר": "framed wall art / painting",
+    "רהיטי מרפסת / גינה": "outdoor patio furniture",
+    "טלוויזיה": "television / TV screen",
+}
+
+SIZE_CLASS_EN: dict[str, str] = {
+    "קטן": "small",
+    "בינוני": "medium",
+    "גדול": "large",
+}
+
+
+def _dims_to_english(dims_txt: str) -> str:
+    """Translates Hebrew dimension strings into crystal-clear English centimeters for FLUX.2."""
+    s = (dims_txt or "").strip()
+    if not s:
+        return ""
+    replacements = (
+        ("(הערכה חזותית)", "(approximate)"),
+        ("(הערכה)", "(approximate)"),
+        ("רוחב", "width"),
+        ("אורך", "length"),
+        ("עומק", "depth"),
+        ("גובה", "height"),
+        ("קוטר", "diameter"),
+        ('ס"מ', "cm"),
+        ("ס''מ", "cm"),
+        ("סמ", "cm"),
+        ("מטרים", "m"),
+        ("מטר", "m"),
+        ("מ'", "m"),
+        ("·", ","),
+    )
+    for src, dst in replacements:
+        s = s.replace(src, dst)
+    return " ".join(s.split())
 
 
 def load_prompt_template() -> str:
@@ -99,6 +158,15 @@ def _read_image_source(image_ref: str) -> bytes:
             raise ValueError("INVALID_LOCAL_STAGED_PATH")
         return candidate.read_bytes()
     if ref.startswith(("http://", "https://")):
+        # Fast local-disk short-circuit for our own Supabase Storage URLs (avoids ~1s HTTP round-trip!)
+        for folder_tok, folder_dir in (("/uploads/", UPLOADS_DIR), ("/staged/", STAGED_DIR)):
+            if folder_tok in ref:
+                cand_name = ref.split(folder_tok, 1)[1].split("?", 1)[0]
+                if cand_name and "/" not in cand_name and "\\" not in cand_name:
+                    root = folder_dir.resolve()
+                    local_hit = (root / cand_name).resolve()
+                    if local_hit.is_relative_to(root) and local_hit.is_file():
+                        return local_hit.read_bytes()
         parsed = urlparse(ref)
         host = (parsed.hostname or "").lower().rstrip(".")
         if not host or host in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or host.endswith((".local", ".internal")):
@@ -145,9 +213,9 @@ def _call_cloudflare_flux_once(
     """
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
     headers = {"Authorization": f"Bearer {api_token}"}
-    # FLUX.2 prices input images per 512x512 tile -> keeping references <= 512px minimizes neuron cost
-    room_ref = _to_jpeg_bytes(room_jpeg, max_dim=512)
-    item_ref = _to_jpeg_bytes(item_jpeg, max_dim=512)
+    # 768px preserves fine drawers, compartments, handles & legs on wide furniture while keeping ~99 Neurons/image (~100 free/day)
+    room_ref = _to_jpeg_bytes(room_jpeg, max_dim=768)
+    item_ref = _to_jpeg_bytes(item_jpeg, max_dim=768)
     files = [
         ("input_image_0", ("room.jpg", room_ref, "image/jpeg")),
         ("input_image_1", ("furniture.jpg", item_ref, "image/jpeg")),
@@ -189,6 +257,109 @@ def _call_cloudflare_flux_once(
         return None, 504, "CF_TIMEOUT"
     except Exception as exc:
         return None, 503, f"CF_NETWORK_ERROR:{exc}"
+
+
+def _call_cloudflare_flux_single_input(
+    *,
+    account_id: str,
+    api_token: str,
+    model: str,
+    prompt: str,
+    room_jpeg: bytes,
+) -> tuple[Optional[bytes], Optional[int], str]:
+    """Single-image FLUX.2 edit used to cleanly erase old furniture before inserting a new piece."""
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
+    headers = {"Authorization": f"Bearer {api_token}"}
+    room_ref = _to_jpeg_bytes(room_jpeg, max_dim=768)
+    files = [("input_image_0", ("room.jpg", room_ref, "image/jpeg"))]
+    out_w, out_h = 1024, 768
+    try:
+        with Image.open(io.BytesIO(room_jpeg)) as rimg:
+            rw, rh = rimg.size
+            if rh > rw * 1.12:
+                out_w, out_h = 768, 1024
+            elif abs(rw - rh) <= max(rw, rh) * 0.12:
+                out_w, out_h = 768, 768
+    except Exception:
+        out_w, out_h = 1024, 768
+    data = {"prompt": prompt, "width": str(out_w), "height": str(out_h)}
+    try:
+        resp = requests.post(url, headers=headers, files=files, data=data, timeout=75)
+        if resp.status_code != 200:
+            return None, resp.status_code, f"CF_ERASE_HTTP_{resp.status_code}"
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if "image/" in ctype:
+            return resp.content, 200, "OK"
+        payload = resp.json()
+        res_obj = payload.get("result")
+        if isinstance(res_obj, dict) and res_obj.get("image"):
+            return base64.b64decode(res_obj["image"]), 200, "OK"
+        return None, 200, "CF_ERASE_UNEXPECTED"
+    except Exception as exc:
+        return None, 503, f"CF_ERASE_ERR:{exc}"
+
+
+def _verify_staging_fidelity_with_gemini(
+    *,
+    item_jpeg: bytes,
+    staged_bytes: bytes,
+    furniture_type_en: str,
+    visual_spec_en: str,
+) -> tuple[bool, str]:
+    """
+    Zero-Neuron Post-Staging Structural Fidelity Gate using free Gemini 3.1 Flash-Lite Vision.
+    Compares the seller's listing photo against the staged room photo to catch "old-furniture repainting"
+    or wrong compartment/drawer/door counts.
+    Returns (is_faithful, english_fix_instruction). Fails open (True, '') on API errors/missing key.
+    """
+    settings = get_settings()
+    api_key = settings["GEMINI_API_KEY"]
+    if not api_key or api_key == "test-fake-key":
+        return True, ""
+    model = settings["GEMINI_TEXT_MODEL"]
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    try:
+        item_b64 = base64.b64encode(_to_jpeg_bytes(item_jpeg, max_dim=512)).decode("ascii")
+        staged_b64 = base64.b64encode(_to_jpeg_bytes(staged_bytes, max_dim=512)).decode("ascii")
+        check_prompt = (
+            f"You are a strict interior-design QA inspector. Image 1 is a secondhand listing photo of a {furniture_type_en} "
+            f"({visual_spec_en}). Image 2 is an AI-staged room where that exact furniture should be placed.\n"
+            "Compare ONLY the furniture piece itself between Image 1 and Image 2.\n"
+            "Return strict JSON only:\n"
+            '- "faithful": true if the placed furniture in Image 2 clearly matches Image 1 in structure, section/column/drawer/door/shelf count, '
+            "silhouette, width proportions, and main colors; false if it merely repainted an existing old stand with wrong compartments/sections, "
+            "dropped columns/drawers, or looks like a completely different piece.\n"
+            '- "fix_instruction": if faithful is false, one crisp English sentence (max 180 chars) describing the exact structural discrepancy to fix '
+            '(e.g. "Draw all 3 wide columns with 2 stacked black drawers on both left and right sides and open white shelf over black drawer in center, spanning full width"). Otherwise empty string.'
+        )
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": check_prompt},
+                        {"inline_data": {"mime_type": "image/jpeg", "data": item_b64}},
+                        {"inline_data": {"mime_type": "image/jpeg", "data": staged_b64}},
+                    ]
+                }
+            ],
+            "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
+        }
+        resp = requests.post(url, json=payload, timeout=14)
+        if resp.status_code != 200:
+            return True, ""
+        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        if text.startswith("```"):
+            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
+        parsed = json.loads(text)
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            parsed = parsed[0]
+        if not isinstance(parsed, dict):
+            return True, ""
+        faithful = bool(parsed.get("faithful", True))
+        fix_note = str(parsed.get("fix_instruction") or "").strip()[:200]
+        return faithful, fix_note
+    except Exception:
+        return True, ""
 
 
 def _call_gemini_image_once(
@@ -380,8 +551,20 @@ def run_process3_stage_item(
         saved_staged = ((fresh_staged["staged_image_path"] if fresh_staged else item.get("staged_image_path")) or "").strip()
 
         # STEP 1: DETERMINISTIC CACHE CHECK (Idempotency - local disk OR persisted Supabase URL)
-        cloud_cache_hit = saved_staged.startswith("http") and cache_filename in saved_staged
+        # When no new placement_hint is supplied, any existing staged version for this (item_id, room_hash)
+        # (including a custom-hint staging) is served as a 0-Neuron Cache Hit so viewing never overwrites it!
+        base_prefix = f"staged_{item_id}_{item['room_image_hash']}"
+        cloud_cache_hit = saved_staged.startswith("http") and (
+            (cache_filename in saved_staged)
+            or (not clean_hint and base_prefix in saved_staged)
+        )
         local_cache_hit = cache_path.exists() and cache_path.stat().st_size >= 4_000
+        if not local_cache_hit and not clean_hint and saved_staged.startswith("/media/staged/") and base_prefix in saved_staged:
+            alt_name = saved_staged.split("/media/staged/", 1)[1].split("?", 1)[0]
+            alt_path = out_dir / alt_name
+            if alt_path.exists() and alt_path.stat().st_size >= 4_000:
+                local_cache_hit = True
+                public_url = f"/media/staged/{alt_name}"
         if local_cache_hit or cloud_cache_hit:
             resolved_cache_url = saved_staged if cloud_cache_hit else public_url
             duration_ms = int((time.perf_counter() - t0) * 1000)
@@ -505,25 +688,28 @@ def _run_process3_uncached_locked(
         }
 
     dims_txt = (item.get("dimensions_text") or "").strip()
+    dims_en = _dims_to_english(dims_txt)
     size_cls = (item.get("size_class") or "בינוני").strip()
+    size_cls_en = SIZE_CLASS_EN.get(size_cls, "medium")
+    ftype_en = FURNITURE_TYPE_EN.get(item["furniture_type"], item["furniture_type"])
     is_est_dims = bool(dims_txt) and ("הערכה" in dims_txt or dims_txt.startswith("~"))
     if dims_txt and not is_est_dims:
         scale_guidance = (
-            f'REAL-WORLD SCALE REFERENCE: The exact physical dimensions of this {item["furniture_type"]} are "{dims_txt}" '
-            f'(size class: {size_cls}). Render it strictly at these true-to-life centimeter proportions relative to the room in input_image_0 '
+            f'REAL-WORLD SCALE REFERENCE: The exact physical dimensions of this {ftype_en} are "{dims_en}" '
+            f'(size class: {size_cls_en}). Render it strictly at these true-to-life centimeter proportions relative to the room in input_image_0 '
             "(use architectural anchors: standard ceiling height ~265 cm, interior doors ~200x80 cm, standard sofa height ~80 cm, standard floor tiles ~30-60 cm) "
             "so the item looks accurately sized in the room — neither oversized nor miniature."
         )
     elif dims_txt and is_est_dims:
         scale_guidance = (
-            f'REAL-WORLD SCALE REFERENCE (approximate visual estimate): Estimated dimensions of this {item["furniture_type"]} are "{dims_txt}" '
-            f'(size class: {size_cls}). Render it at these realistic human-scale centimeter proportions relative to the room walls, ceiling (~265 cm), '
-            "doors (~200x80 cm), floor tiles (~30-60 cm), and existing furniture in input_image_0 — neither oversized nor miniature."
+            f'REAL-WORLD SCALE REFERENCE (approximate visual estimate): Estimated physical dimensions of this {ftype_en} are "{dims_en}" '
+            f'(size class: {size_cls_en}). Render it at these realistic human-scale centimeter proportions relative to the room walls, ceiling (~265 cm), '
+            "doors (~200x80 cm), floor tiles (~30-60 cm), and existing furniture in input_image_0 — neither shrunk to the old furniture's size nor miniature."
         )
     else:
         scale_guidance = (
-            f'REAL-WORLD SCALE REFERENCE: Size class is "{size_cls}". '
-            f'Match realistic real-world proportions for a {size_cls} {item["furniture_type"]} relative to the room walls, ceiling (~265 cm), doors (~200 cm), and existing furniture in input_image_0.'
+            f'REAL-WORLD SCALE REFERENCE: Size class is "{size_cls_en}" ({size_cls}). '
+            f"Match realistic real-world proportions for a {size_cls_en} {ftype_en} relative to the room walls, ceiling (~265 cm), doors (~200 cm), and existing furniture in input_image_0."
         )
 
     if placement_hint:
@@ -532,10 +718,16 @@ def _run_process3_uncached_locked(
             "inside input_image_0 while strictly keeping the rest of the room architecture and lighting untouched."
         )
 
+    visual_spec_en = (item.get("visual_spec_en") or "").strip()
+    if not visual_spec_en:
+        visual_spec_en = (
+            f"Exact {ftype_en} photographed in input_image_1 (preserve every drawer, door, open shelf, column count, "
+            f"legs/base, color, and full horizontal width faithfully)."
+        )
+
     prompt = load_prompt_template().format(
-        item_title=item["title"],
-        furniture_type=item["furniture_type"],
-        item_description=(item.get("short_summary_he") or item.get("description") or "")[:260],
+        furniture_type_en=ftype_en,
+        item_visual_spec_en=visual_spec_en,
         scale_guidance=scale_guidance,
     )
 
@@ -681,6 +873,54 @@ def _run_process3_uncached_locked(
             "quota": get_quota_status(db_path=db_path),
         }
 
+    # STEP 4B: ZERO-NEURON GEMINI STRUCTURAL FIDELITY GATE + AUTOMATIC ERASE-THEN-INSERT RETRY
+    # Prevents "old furniture repainting" (e.g. keeping an old 4-cubby stand instead of a 3-column console).
+    fidelity_retried = False
+    primary_cost_est = max(1, int(settings["NEURONS_PER_PRIMARY_IMAGE"]))
+    if (
+        cf_ready
+        and provider_used == "cloudflare_flux2"
+        and quota_before["neurons_remaining"] >= primary_cost_est * 3
+    ):
+        is_faithful, fix_note = _verify_staging_fidelity_with_gemini(
+            item_jpeg=item_jpeg,
+            staged_bytes=generated_bytes,
+            furniture_type_en=ftype_en,
+            visual_spec_en=visual_spec_en,
+        )
+        if not is_faithful:
+            # Stage 1: Cleanly erase the old furniture from image 0 so FLUX.2 cannot anchor to its old compartments!
+            erase_prompt = (
+                f"In image 0, if an existing {ftype_en} is present, completely remove and erase it (its entire body, shelves, drawers, doors, "
+                "and legs), revealing clean continuous wall and floor behind it. If no existing "
+                f"{ftype_en} is present in image 0, leave image 0 completely unchanged. Keep the rest of the room, walls, floor, "
+                "lighting, wall art, surrounding furniture, and any TV cleanly intact. Photorealistic interior photo, no text."
+            )
+            cleaned_room_bytes, _, _ = _call_cloudflare_flux_single_input(
+                account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
+                api_token=settings["CLOUDFLARE_API_TOKEN"],
+                model=settings["CLOUDFLARE_IMAGE_MODEL"],
+                prompt=erase_prompt,
+                room_jpeg=room_jpeg,
+            )
+            retry_room = cleaned_room_bytes if (cleaned_room_bytes and validate_generated_image_bytes(cleaned_room_bytes)[0]) else room_jpeg
+            retry_prompt = (
+                prompt
+                + f"\nCRITICAL FIDELITY CORRECTION: {fix_note or 'Match the exact section/drawer/door count and full width of image 1 without reusing any old furniture shape.'}"
+            )
+            retry_bytes, _, _ = _call_cloudflare_flux_once(
+                account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
+                api_token=settings["CLOUDFLARE_API_TOKEN"],
+                model=settings["CLOUDFLARE_IMAGE_MODEL"],
+                prompt=retry_prompt,
+                room_jpeg=retry_room,
+                item_jpeg=item_jpeg,
+            )
+            if retry_bytes and validate_generated_image_bytes(retry_bytes)[0]:
+                generated_bytes = retry_bytes
+                retries_used += 1
+                fidelity_retried = True
+
     # Normalize & save atomically to deterministic cache path (prevents partial/corrupt files under concurrency)
     tmp_path = out_dir / f".tmp_{uuid.uuid4().hex[:8]}_{cache_filename}"
     with Image.open(io.BytesIO(generated_bytes)) as img:
@@ -712,7 +952,7 @@ def _run_process3_uncached_locked(
         items_in=1,
         items_approved=1,
         duration_ms=duration_ms,
-        details=f"item_id={item_id}, file={cache_filename}",
+        details=f"item_id={item_id}, file={cache_filename}" + (", fidelity_erase_retry=true" if fidelity_retried else ""),
         db_path=db_path,
     )
 

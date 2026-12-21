@@ -283,7 +283,14 @@ def health_check() -> dict[str, Any]:
 @app.get("/", include_in_schema=False)
 @app.get("/admin", include_in_schema=False)
 def serve_index() -> FileResponse:
-    return FileResponse(str(STATIC_DIR / "index.html"))
+    return FileResponse(
+        str(STATIC_DIR / "index.html"),
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
 
 
 @app.get("/apple-touch-icon.png", include_in_schema=False)

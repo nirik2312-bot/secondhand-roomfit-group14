@@ -1250,8 +1250,9 @@ window.stageItem = async function (itemId, placementHint = "") {
       }
       showToast(data.error || "שגיאה בהפקת ההדמיה.", "error");
       if (btn) {
+        const curItem = state.catalog.find((x) => x.id === itemId);
         btn.disabled = false;
-        btn.textContent = "נסה שוב";
+        btn.textContent = curItem?.staged_image_path ? "צפה בהדמיה בחדר שלך" : "נסה שוב";
       }
       const errMBtn = getActiveModalBtn();
       if (errMBtn && errMBtn.dataset.mode !== "download") {

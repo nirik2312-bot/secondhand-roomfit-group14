@@ -1,10 +1,10 @@
-Place ONLY the secondhand furniture item ({furniture_type}: "{item_title}") extracted from the second image (input_image_1) naturally inside the real room shown in the first image (input_image_0).
-Additional item details: "{item_description}".
+Place the exact secondhand furniture piece ({furniture_type_en}) from image 1 into the real room in image 0.
+EXACT FURNITURE DESIGN IN image 1 TO REPRODUCE FAITHFULLY: {item_visual_spec_en}
 {scale_guidance}
-CRITICAL BACKGROUND RULES:
-1. Completely IGNORE and discard the seller's background room, walls, windows, curtains, tiles, and clutter from input_image_1 — extract ONLY the furniture object itself.
-2. Preserve 100% of the exact room architecture from input_image_0: walls, floor, windows, ceiling, lighting direction, air conditioner, existing paintings, and existing surrounding furniture. Do NOT add new windows or change the room's floor/walls.
-3. PLACEMENT RULE: If input_image_0 already contains an existing item of the same furniture type ({furniture_type}), cleanly replace that existing item in the same position. If no such item exists in input_image_0, place the new {furniture_type} in the most natural, uncluttered spot appropriate for it (rugs flat on the floor beneath/in front of seating; mirrors, wall art, or TVs centered on an open wall at natural height; lamps, nightstands, chairs, or cabinets on open floor/wall space without blocking doors or walkways).
-4. Keep the exact shape, material, color, and design of the furniture item from input_image_1 without inventing a different item.
-5. Match realistic scale, floor perspective, contact shadows, and ambient room lighting so the furniture looks genuinely photographed inside the room in input_image_0.
-Single clean photorealistic interior photo, no text, no watermarks, no split screen.
+STRICT STRUCTURAL FIDELITY RULES:
+1. COMPLETELY REMOVE any old {furniture_type_en} in image 0 — erase its entire frame, shelves, cubbies, legs, and width. NEVER repaint, recolor, or reuse the compartments or silhouette of the old furniture in image 0.
+2. REPRODUCE THE EXACT 3D STRUCTURE OF THE FURNITURE IN image 1: exact number of columns, sections, drawers, doors, open shelves, handles, legs/plinth base, colors, and materials. Every drawer and section from image 1 must appear accurately.
+3. TRUE REAL-WORLD WIDTH & PROPORTIONS: render the item from image 1 at its true physical width, depth, and height relative to image 0's walls, ceiling (~265 cm), interior doors (~200x80 cm), floor tiles (~30-60 cm), and TV/surrounding decor. If the item from image 1 is wider or taller than any old item in image 0, let it physically span its true wider/taller footprint without shrinking it. If a TV stood on top of the old console in image 0, place that same TV cleanly on top of the new console.
+4. IGNORE the seller's background room, walls, floor, rug, TV, and clutter from image 1 — copy ONLY the furniture piece itself.
+5. PRESERVE image 0's real room architecture, walls, floor, lighting, shadows, wall decor, and surrounding furniture unchanged.
+Single clean photorealistic interior photograph with natural contact shadows and perspective, no text, no watermarks, no split screen.

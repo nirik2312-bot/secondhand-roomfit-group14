@@ -119,6 +119,7 @@ def init_db(db_path: Path | None = None) -> None:
                 image_url TEXT NOT NULL,
                 description TEXT DEFAULT '',
                 short_summary_he TEXT DEFAULT '',
+                visual_spec_en TEXT NOT NULL DEFAULT '',
                 dimensions_text TEXT NOT NULL DEFAULT '',
                 pickup_details TEXT NOT NULL DEFAULT '',
                 item_condition TEXT NOT NULL DEFAULT 'לא צוין',
@@ -183,7 +184,7 @@ def init_db(db_path: Path | None = None) -> None:
         )
         # Safe additive schema migration for existing SQLite/Supabase DBs
         existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(catalog_items)").fetchall()}
-        for col_name in ("color_match", "shape_match", "material_style_match", "dimensions_text", "pickup_details"):
+        for col_name in ("color_match", "shape_match", "material_style_match", "dimensions_text", "pickup_details", "visual_spec_en"):
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE catalog_items ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''")
         search_cols = {r["name"] for r in conn.execute("PRAGMA table_info(search_requests)").fetchall()}
@@ -294,7 +295,7 @@ def get_daily_image_usage(
     with get_conn(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT provider_used, cache_hit, created_at
+            SELECT provider_used, cache_hit, details, created_at
             FROM pipeline_audit_log
             WHERE process_name = 'Process3_RoomStaging'
               AND status = 'SUCCESS'
@@ -324,7 +325,7 @@ def get_daily_image_usage(
         elif "fallback" in (r["provider_used"] or "").lower():
             fallback_used += 1
         else:
-            primary_used += 1
+            primary_used += 3 if "fidelity_erase_retry=true" in (r["details"] or "") else 1
 
     total_used = primary_used + fallback_used
     return {
