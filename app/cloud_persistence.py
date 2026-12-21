@@ -5,8 +5,16 @@ import time
 from typing import Optional
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from app.config import DB_PATH, STAGED_DIR, UPLOADS_DIR, get_settings
+
+_ORIG_REQ_GET = requests.get
+_ORIG_REQ_POST = requests.post
+_SB_POOL = requests.Session()
+_sb_adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+_SB_POOL.mount("https://", _sb_adapter)
+_SB_POOL.mount("http://", _sb_adapter)
 
 
 def is_supabase_configured() -> bool:
@@ -44,7 +52,8 @@ def upload_bytes_to_supabase(
     headers["x-upsert"] = "true"
     for attempt in range(2):
         try:
-            r = requests.post(url, headers=headers, data=data, timeout=20)
+            poster = _SB_POOL.post if requests.post is _ORIG_REQ_POST else requests.post
+            r = poster(url, headers=headers, data=data, timeout=20)
             if r.status_code in (200, 201):
                 return f"{base}/storage/v1/object/public/{bucket}/{remote_path.lstrip('/')}"
         except Exception:
@@ -62,11 +71,12 @@ def download_bytes_from_supabase(remote_path: str) -> Optional[bytes]:
     bucket = s["SUPABASE_BUCKET"]
     url = f"{base}/storage/v1/object/authenticated/{bucket}/{remote_path.lstrip('/')}"
     try:
-        r = requests.get(url, headers=_headers(), timeout=20)
+        getter = _SB_POOL.get if requests.get is _ORIG_REQ_GET else requests.get
+        r = getter(url, headers=_headers(), timeout=20)
         if r.status_code == 200 and r.content:
             return r.content
         pub_url = f"{base}/storage/v1/object/public/{bucket}/{remote_path.lstrip('/')}"
-        r2 = requests.get(pub_url, timeout=20)
+        r2 = getter(pub_url, timeout=20)
         if r2.status_code == 200 and r2.content:
             return r2.content
         return None

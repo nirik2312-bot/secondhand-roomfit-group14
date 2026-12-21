@@ -1546,8 +1546,13 @@ h1, h2, h3, .brand-wordmark {
 }
 
 .data-table td:last-child {
-  overflow-wrap: anywhere;
-  max-width: 240px;
+  min-width: 220px;
+  max-width: 360px;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  direction: ltr;
+  text-align: left;
+  font-size: 0.78rem;
 }
 
 .data-table thead th {

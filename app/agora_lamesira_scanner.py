@@ -163,13 +163,14 @@ def scan_agora_live_with_status(
             search_url = f"https://www.agora.co.il/toGet.asp?dealType=1&iseek={quote(q)}"
             if page > 1:
                 search_url += f"&page={page}"
-            resp = session.get(search_url, timeout=(5, 9))
+            resp = session.get(search_url, timeout=(3.0, 5.5))
             if resp.status_code != 200:
                 if page == 1:
                     return results, f"agora=BLOCKED_HTTP_{resp.status_code}"
                 break
             pages_scanned += 1
-            resp.encoding = resp.apparent_encoding or "utf-8"
+            if not resp.encoding or resp.encoding.lower() in ("iso-8859-1", "latin-1"):
+                resp.encoding = resp.apparent_encoding or "utf-8"
             soup = BeautifulSoup(resp.text, "html.parser")
             new_on_page = 0
 
@@ -285,92 +286,118 @@ def scan_lamesira_live_with_status(
     2. Falls back to latest feed (/listings?page=1) only if targeted queries found 0 items.
     All candidates pass strict deterministic Hebrew keyword inclusion/exclusion filtering.
     """
+    import threading
+
     results: list[RawMatchInput] = []
     query_terms = LEMESIRA_SEARCH_QUERIES.get(furniture_type, (furniture_type.split()[0],))
     seen_urls: set[str] = set()
     visited_pages: set[str] = set()
+    state_lock = threading.Lock()
     last_err = ""
     pages_scanned = 0
-
-    session = requests.Session()
-    session.headers.update(HTTP_HEADERS)
     scan_t0 = time.perf_counter()
     consecutive_net_errs = 0
 
     def _scrape_cursor_chain(start_url: str, max_hops: int) -> None:
         nonlocal last_err, pages_scanned, consecutive_net_errs
+        local_session = requests.Session()
+        local_session.headers.update(HTTP_HEADERS)
         next_url = start_url
         hops = 0
-        while next_url and hops < max_hops and len(results) < limit:
-            if next_url in visited_pages:
-                break
-            if (time.perf_counter() - scan_t0) > 25.0 or consecutive_net_errs >= 2:
-                break
-            visited_pages.add(next_url)
-            hops += 1
-            try:
-                resp = session.get(next_url, timeout=(5, 8))
-                consecutive_net_errs = 0
-                if resp.status_code != 200:
-                    last_err = f"HTTP_{resp.status_code}"
+        try:
+            while next_url and hops < max_hops:
+                with state_lock:
+                    if len(results) >= limit or next_url in visited_pages or consecutive_net_errs >= 2:
+                        break
+                    if (time.perf_counter() - scan_t0) > 22.0:
+                        break
+                    visited_pages.add(next_url)
+                hops += 1
+                try:
+                    resp = local_session.get(next_url, timeout=(3.5, 6.5))
+                    with state_lock:
+                        consecutive_net_errs = 0
+                    if resp.status_code != 200:
+                        with state_lock:
+                            last_err = f"HTTP_{resp.status_code}"
+                        break
+                    with state_lock:
+                        pages_scanned += 1
+                    if not resp.encoding or resp.encoding.lower() in ("iso-8859-1", "latin-1"):
+                        resp.encoding = resp.apparent_encoding or "utf-8"
+                    soup = BeautifulSoup(resp.text, "html.parser")
+                    links_seen_on_page = 0
+
+                    for a in soup.find_all("a", href=True):
+                        href = a["href"].strip()
+                        if "/listings/" not in href or href.rstrip("/").endswith(("/listings", "/listings/new")):
+                            continue
+                        full_url = urljoin("https://lemesira.co.il/", href)
+                        title = " ".join(a.get_text(" ", strip=True).split())
+                        if len(title) < 4 or title in ("חדש", "למסירה", "צפייה", "פרסום מודעה"):
+                            continue
+                        links_seen_on_page += 1
+                        if not _title_matches_category(title, furniture_type):
+                            continue
+                        card_text = title
+                        if a.parent:
+                            p_txt = " ".join(a.parent.get_text(" ", strip=True).split())
+                            if len(p_txt) <= 260:
+                                card_text = p_txt
+                        detected_city = normalize_city(card_text) or ""
+                        with state_lock:
+                            if full_url in seen_urls or len(results) >= limit:
+                                continue
+                            seen_urls.add(full_url)
+                            results.append(
+                                RawMatchInput(
+                                    source_site="למסירה",
+                                    title=title[:120],
+                                    raw_city=detected_city,
+                                    style_match_level="בינונית",
+                                    listing_url=full_url,
+                                    price_ils=0,
+                                )
+                            )
+                            if len(results) >= limit:
+                                return
+
+                    if links_seen_on_page == 0:
+                        break
+                    with state_lock:
+                        visited_snapshot = set(visited_pages)
+                    next_url = _find_lemesira_next_cursor(soup, visited_snapshot)
+                except Exception as exc:
+                    with state_lock:
+                        last_err = type(exc).__name__
+                        consecutive_net_errs += 1
                     break
-                pages_scanned += 1
-                resp.encoding = resp.apparent_encoding or "utf-8"
-                soup = BeautifulSoup(resp.text, "html.parser")
-                links_seen_on_page = 0
+        finally:
+            local_session.close()
 
-                for a in soup.find_all("a", href=True):
-                    href = a["href"].strip()
-                    if "/listings/" not in href or href.rstrip("/").endswith(("/listings", "/listings/new")):
-                        continue
-                    full_url = urljoin("https://lemesira.co.il/", href)
-                    title = " ".join(a.get_text(" ", strip=True).split())
-                    if len(title) < 4 or title in ("חדש", "למסירה", "צפייה", "פרסום מודעה"):
-                        continue
-                    links_seen_on_page += 1
-                    if full_url in seen_urls:
-                        continue
-                    if not _title_matches_category(title, furniture_type):
-                        continue
-                    seen_urls.add(full_url)
-                    # Inspect only this card's own text (never climb to a multi-card grid container!)
-                    card_text = title
-                    if a.parent:
-                        p_txt = " ".join(a.parent.get_text(" ", strip=True).split())
-                        if len(p_txt) <= 260:
-                            card_text = p_txt
-                    detected_city = normalize_city(card_text) or ""
-                    results.append(
-                        RawMatchInput(
-                            source_site="למסירה",
-                            title=title[:120],
-                            raw_city=detected_city,
-                            style_match_level="בינונית",
-                            listing_url=full_url,
-                            price_ils=0,
-                        )
-                    )
-                    if len(results) >= limit:
-                        return
-
-                if links_seen_on_page == 0:
-                    break
-                next_url = _find_lemesira_next_cursor(soup, visited_pages)
-            except Exception as exc:
-                last_err = type(exc).__name__
-                consecutive_net_errs += 1
-                break
-
-    try:
+    if len(query_terms) > 1:
+        with ThreadPoolExecutor(max_workers=min(2, len(query_terms))) as qpool:
+            futs = [
+                qpool.submit(
+                    _scrape_cursor_chain,
+                    f"https://lemesira.co.il/listings?q={quote(term)}",
+                    max_pages_per_query,
+                )
+                for term in query_terms
+            ]
+            for fut in futs:
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+    else:
         for term in query_terms:
-            if len(results) >= limit or (time.perf_counter() - scan_t0) > 25.0:
+            if len(results) >= limit or (time.perf_counter() - scan_t0) > 22.0:
                 break
             _scrape_cursor_chain(f"https://lemesira.co.il/listings?q={quote(term)}", max_pages_per_query)
 
-        if not results and consecutive_net_errs < 2:
-            _scrape_cursor_chain("https://lemesira.co.il/listings?page=1", 1)
-    finally:
-        session.close()
+    if not results and consecutive_net_errs < 2:
+        _scrape_cursor_chain("https://lemesira.co.il/listings?page=1", 1)
 
     status = (
         f"lemesira=OK({len(results)},p={pages_scanned})"

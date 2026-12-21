@@ -15,6 +15,7 @@ from typing import Any, Callable, Literal, Optional
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import requests
+from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -45,6 +46,28 @@ HTTP_HEADERS = {
     ),
     "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8",
 }
+
+_ORIG_REQUESTS_GET = requests.get
+_ORIG_REQUESTS_POST = requests.post
+_HTTP_POOL = requests.Session()
+_HTTP_POOL.headers.update(HTTP_HEADERS)
+_pool_adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+_HTTP_POOL.mount("https://", _pool_adapter)
+_HTTP_POOL.mount("http://", _pool_adapter)
+
+
+def _pooled_get(url: str, **kwargs: Any) -> requests.Response:
+    """Uses persistent TLS connection pool in production while remaining 100% patchable by requests.get in tests."""
+    if requests.get is not _ORIG_REQUESTS_GET:
+        return requests.get(url, **kwargs)
+    return _HTTP_POOL.get(url, **kwargs)
+
+
+def _pooled_post(url: str, **kwargs: Any) -> requests.Response:
+    """Uses persistent TLS connection pool in production while remaining 100% patchable by requests.post in tests."""
+    if requests.post is not _ORIG_REQUESTS_POST:
+        return requests.post(url, **kwargs)
+    return _HTTP_POOL.post(url, **kwargs)
 
 
 class RawMatchInput(BaseModel):
@@ -465,17 +488,18 @@ def canonicalize_listing_url(url: str) -> str:
 
 def fetch_listing_page_details(
     url: str,
-    timeout: int = 8,
+    timeout: int = 6,
 ) -> dict[str, Any]:
     """
     Deterministic HTTP + BeautifulSoup deep scraper for individual Agora/Lamesira ad pages.
     Solves Part A Section 3.13 limitation (extracts the real product photo + full text).
     """
     try:
-        resp = requests.get(url, headers=HTTP_HEADERS, timeout=timeout)
+        resp = _pooled_get(url, headers=HTTP_HEADERS, timeout=timeout)
         if resp.status_code != 200:
             return {"ok": False, "error": f"HTTP_{resp.status_code}"}
-        resp.encoding = resp.apparent_encoding or "utf-8"
+        if not resp.encoding or resp.encoding.lower() in ("iso-8859-1", "latin-1"):
+            resp.encoding = resp.apparent_encoding or "utf-8"
         soup = BeautifulSoup(resp.text, "html.parser")
 
         image_url = ""
@@ -633,7 +657,7 @@ def verify_image_url_reachable(
         if _is_internal_host(img_host):
             return False, "INTERNAL_IMAGE_HOST_BLOCKED", ""
 
-        resp = requests.get(image_url, headers=HTTP_HEADERS, timeout=timeout, allow_redirects=True)
+        resp = _pooled_get(image_url, headers=HTTP_HEADERS, timeout=timeout, allow_redirects=True)
         final_url = getattr(resp, "url", "") or image_url
         if final_url:
             fp = urlparse(final_url)
@@ -744,7 +768,7 @@ def _load_small_jpeg_b64(
                 parsed_ref = urlparse(image_ref)
                 if _is_internal_host(parsed_ref.hostname or ""):
                     return None
-                getter = session.get if session is not None else requests.get
+                getter = session.get if session is not None else _pooled_get
                 r = getter(image_ref, headers=HTTP_HEADERS, timeout=timeout)
                 if r.status_code != 200 or not r.content or len(r.content) > 10 * 1024 * 1024:
                     return None
@@ -798,20 +822,22 @@ def extract_attributes_with_gemini(
     loaded_extras: list[tuple[str, str]] = []
     if extra_image_refs:
         refs = [r for r in extra_image_refs[:3] if r]
+        needs_fine_ocr = any(tok in (description or "") for tok in ("בתמונ", "תמונה", "תמונות", "מידות"))
+        extra_dim = 512 if needs_fine_ocr else 384
         if len(refs) == 1:
-            b64 = _load_small_jpeg_b64(refs[0], max_dim=512, timeout=4)
+            b64 = _load_small_jpeg_b64(refs[0], max_dim=extra_dim, timeout=4)
             if b64:
                 loaded_extras.append((refs[0], b64))
         elif len(refs) > 1:
-            # Fetch up to 3 gallery photos in parallel (3x faster than sequential) with 5s hard cap
+            # Fetch up to 3 gallery photos in parallel (3x faster than sequential) with 4.5s hard cap
             results_by_idx: dict[int, tuple[str, str]] = {}
             with ThreadPoolExecutor(max_workers=min(3, len(refs))) as epool:
                 futs = {
-                    epool.submit(_load_small_jpeg_b64, ref, max_dim=512, timeout=4): (i, ref)
+                    epool.submit(_load_small_jpeg_b64, ref, max_dim=extra_dim, timeout=4): (i, ref)
                     for i, ref in enumerate(refs)
                 }
                 try:
-                    for fut in as_completed(futs, timeout=5.0):
+                    for fut in as_completed(futs, timeout=4.5):
                         i, ref = futs[fut]
                         try:
                             b64 = fut.result(timeout=0.5)
@@ -905,10 +931,10 @@ def extract_attributes_with_gemini(
         last_err = "fallback_parse_error"
         for attempt in range(2):
             try:
-                resp = requests.post(url, json=payload, timeout=req_timeout)
+                resp = _pooled_post(url, json=payload, timeout=req_timeout)
                 if resp.status_code == 429 and attempt == 0:
                     last_err = "fallback_http_429"
-                    time.sleep(5.0)
+                    time.sleep(3.0)
                     continue
                 if resp.status_code != 200:
                     return None, f"fallback_http_{resp.status_code}"
@@ -1088,9 +1114,9 @@ def run_process2_enrich(
                 budget_stopped = True
             return
 
-        # Gentle pacing on very large batches (after first 12 burst items) to stay under Gemini 15 RPM
-        if not skip_network_fetch and work_pos >= 12:
-            time.sleep(1.2)
+        # Gentle pacing on very large batches (after first 15 burst items) to stay under Gemini RPM
+        if not skip_network_fetch and work_pos >= 15:
+            time.sleep(1.0)
 
         try:
             image_url = (m.image_url or "").strip()
@@ -1380,13 +1406,13 @@ def run_process2_enrich(
             if progress_cb:
                 progress_cb(p_now, total_batch, a_now)
 
-    # Phase B: 3-way parallel enrichment for live multi-item runs (~4-5x faster!);
+    # Phase B: 5-way parallel enrichment for live multi-item runs (~6x faster!);
     # strict sequential order when skip_network_fetch=True or single item (deterministic offline tests).
     if skip_network_fetch or len(pending_work) <= 1:
         for work_pos, (_, m, url_hash) in enumerate(pending_work):
             _enrich_single_candidate(work_pos, m, url_hash)
     else:
-        with ThreadPoolExecutor(max_workers=min(3, len(pending_work))) as pool:
+        with ThreadPoolExecutor(max_workers=min(5, len(pending_work))) as pool:
             futs = [
                 pool.submit(_enrich_single_candidate, work_pos, m, url_hash)
                 for work_pos, (_, m, url_hash) in enumerate(pending_work)

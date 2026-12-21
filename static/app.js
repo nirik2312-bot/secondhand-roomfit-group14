@@ -1594,7 +1594,7 @@ function startLocalAsyncPolling(searchId) {
     }
   };
 
-  state.localPollTimer = setInterval(pollOnce, 2500);
+  state.localPollTimer = setInterval(pollOnce, 1400);
   state._triggerLocalPollNow = pollOnce;
   pollOnce();
 }
