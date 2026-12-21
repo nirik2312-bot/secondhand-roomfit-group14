@@ -1306,6 +1306,71 @@ def test_crop_item_by_box_bounds_and_padding():
     assert process3_stager._crop_item_by_box(raw, [900, 900, 100, 100]) == raw
 
 
+def test_category_aware_placement_erase_and_hebrew_dimensions():
+    # 1. TV erase rule MUST keep TV console/stand intact
+    _, _, tv_geo, tv_erase = process3_stager._build_category_placement_and_erase_rules(
+        furniture_type_he="טלוויזיה",
+        base_ftype_en="television / TV screen",
+        title="טלוויזיה 55 אינץ",
+        description="",
+        dims_txt="",
+        size_cls_en="medium",
+    )
+    assert "TV console/stand" in tv_geo and "leaving the TV console/stand underneath" in tv_erase
+
+    # 2. Area rug lies flat under furniture; erase rule keeps sofas/tables intact
+    _, _, rug_geo, rug_erase = process3_stager._build_category_placement_and_erase_rules(
+        furniture_type_he="שטיח",
+        base_ftype_en="area rug",
+        title="שטיח סלון",
+        description="",
+        dims_txt='200×300 ס"מ',
+        size_cls_en="large",
+    )
+    assert "UNDERNEATH" in rug_geo and "keeping ALL sofas, tables, chairs" in rug_erase
+
+    # 3. Wall art hangs on wall; never removes sofas/beds below
+    _, _, art_geo, art_erase = process3_stager._build_category_placement_and_erase_rules(
+        furniture_type_he="תמונה / ציור לקיר",
+        base_ftype_en="framed wall art / painting",
+        title="ציור שמן ממוסגר",
+        description="",
+        dims_txt='רוחב 80 · גובה 60 ס"מ',
+        size_cls_en="small",
+    )
+    assert "WALL-MOUNTED" in art_geo and "keeping ALL floor furniture" in art_erase
+
+    # 4. Compact 2-seat sofa & round coffee table & narrow single bed subtype overrides
+    sofa_t, sofa_sz, sofa_geo, _ = process3_stager._build_category_placement_and_erase_rules(
+        furniture_type_he="ספה",
+        base_ftype_en="sofa / couch",
+        title="ספה דו מושבית שמורה",
+        description="",
+        dims_txt='רוחב 150 ס"מ',
+        size_cls_en="large",
+    )
+    assert "2-seater" in sofa_t and "large" not in sofa_sz and "compact 2-seater" in sofa_geo
+
+    tbl_t, _, tbl_geo, _ = process3_stager._build_category_placement_and_erase_rules(
+        furniture_type_he="שולחן סלון",
+        base_ftype_en="coffee table",
+        title="שולחן סלון עגול",
+        description="",
+        dims_txt='קוטר 80 ס"מ',
+        size_cls_en="medium",
+    )
+    assert "round" in tbl_t and "ROUND" in tbl_geo
+
+    # 5. Hebrew "על" & decimal meter dimension extraction + English translation
+    d1, _ = process2_enricher.extract_structured_specs("מיטת נוער", "מידות 200 על 100 במצב טוב")
+    assert d1 == '200×100 ס"מ'
+    d2, _ = process2_enricher.extract_structured_specs("שולחן אוכל", "גודל 1.80x0.90 עץ מלא")
+    assert d2 == '180×90 ס"מ'
+    en_dims = process3_stager._dims_to_english('אורך 180 ס"מ (נפתח ב-100 ס"מ נוספים)')
+    assert "extendable" in en_dims and "נפתח" not in en_dims
+
+
+
 
 
 

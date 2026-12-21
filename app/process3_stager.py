@@ -97,6 +97,12 @@ def _dims_to_english(dims_txt: str) -> str:
         ("מטרים", "m"),
         ("מטר", "m"),
         ("מ'", "m"),
+        ("נפתח ל-", "extendable to "),
+        ("נפתח ב-", "extendable by "),
+        ("נפתח לעוד", "extendable by"),
+        ("נפתח", "extendable"),
+        ("נוספים", "extra"),
+        (" על ", " x "),
         ("·", ","),
     )
     for src, dst in replacements:
@@ -754,6 +760,129 @@ def run_process3_stage_item(
         )
 
 
+def _build_category_placement_and_erase_rules(
+    *,
+    furniture_type_he: str,
+    base_ftype_en: str,
+    title: str,
+    description: str,
+    dims_txt: str,
+    size_cls_en: str,
+) -> tuple[str, str, str, str]:
+    """
+    Deterministic category-aware geometry, subtype-scale, and safe-erase rules across ALL 22 categories.
+    Returns (effective_ftype_en, effective_size_cls_en, placement_geometry_hint, safe_erase_prompt).
+    """
+    blob = f"{title or ''} {description or ''} {dims_txt or ''}".lower()
+    raw_nums = [float(n.replace(",", ".")) for n in re.findall(r"\d+(?:[.,]\d+)?", dims_txt or "")]
+    nums_cm = [n * 100.0 if 0.4 <= n <= 4.0 else n for n in raw_nums if n > 0]
+    min_cm = min(nums_cm) if nums_cm else None
+    max_cm = max(nums_cm) if nums_cm else None
+
+    eff_ftype = base_ftype_en
+    eff_size = size_cls_en
+    geo_hint = ""
+    erase_prompt = (
+        f"In image 0, if an existing {base_ftype_en} is present, completely remove and erase it (its entire frame, headboard, footboard, "
+        "mattress, bedding, pillows, cushions, shelves, drawers, doors, and legs), revealing completely empty bare wall and clean continuous "
+        f"floor/rug behind it. If no existing {base_ftype_en} is present in image 0, leave image 0 completely unchanged. Keep the rest of the room, "
+        "walls, floor, lighting, wall art, surrounding furniture, and any TV cleanly intact. Photorealistic interior photo, no text."
+    )
+
+    if furniture_type_he == "מיטה":
+        is_single = (
+            any(t in blob for t in ("יחיד", "נוער", "ילדים", "מיטת יחיד", "מיטת נוער", "מיטת ילדים"))
+            or (len(nums_cm) >= 2 and min_cm is not None and min_cm <= 115.0)
+        )
+        if is_single:
+            eff_ftype = "narrow single twin bed"
+            eff_size = "narrow single/twin (NOT double or king)"
+            geo_hint = (
+                " CRITICAL SINGLE-BED WIDTH RULE: This is a NARROW SINGLE / TWIN bed (~90-100 cm wide — ONLY HALF the width of a double/king bed, "
+                "wide enough for ONE person only). Leave wide empty floor/rug space on the left and right sides between this narrow bed and any nightstands — "
+                "NEVER stretch or widen it to touch both nightstands!"
+            )
+    elif furniture_type_he == "ספה":
+        if any(t in blob for t in ("דו מושבית", "דו-מושבית", "ספת יחיד", "2 מושבים")) or (max_cm is not None and max_cm <= 165.0):
+            eff_ftype = "compact 2-seater loveseat sofa"
+            eff_size = "compact 2-seater (NOT a wide sectional)"
+            geo_hint = (
+                " SUBTYPE SCALE RULE: Render strictly as a compact 2-seater sofa (~140-165 cm wide) — NEVER stretch it into an L-shaped sectional or 3-seater."
+            )
+        elif any(t in blob for t in ("פינתית", "שזלונג", "ספה ר", "ספת ר", "פינתי")):
+            eff_ftype = "L-shaped corner sectional sofa"
+            geo_hint = " SUBTYPE SHAPE RULE: Preserve the exact L-shaped chaise/corner sectional orientation seen in image 1."
+    elif furniture_type_he in ("שולחן סלון", "שולחן אוכל", "שולחן כתיבה"):
+        if any(t in blob for t in ("עגול", "עגולה", "קוטר")):
+            eff_ftype = f"round {base_ftype_en}"
+            geo_hint = " SHAPE RULE: Strictly render a ROUND circular tabletop exactly like image 1 — NEVER turn it into a rectangle."
+        if max_cm is not None and max_cm <= 95.0:
+            eff_size = "compact small"
+            geo_hint += " Keep its compact small footprint without stretching it."
+    elif furniture_type_he in ("ארון", "שידה / קומודה"):
+        if any(t in blob for t in ("2 דלתות", "שתי דלתות")) or (max_cm is not None and max_cm <= 90.0):
+            eff_size = "narrow compact"
+            geo_hint = " WIDTH RULE: Keep strictly narrow and compact — NEVER stretch wall-to-wall."
+    elif furniture_type_he == "שטיח":
+        geo_hint = (
+            " FLOOR-RUG PLACEMENT RULE: Lay this area rug completely FLAT on the floor UNDERNEATH existing sofas, coffee tables, or chairs in image 0 "
+            "with realistic furniture legs resting on top of the rug. NEVER erase sofas/tables and NEVER hang a rug on a wall."
+        )
+        erase_prompt = (
+            "In image 0, if an existing floor rug/carpet is present, remove ONLY the old rug to reveal clean continuous bare flooring underneath, "
+            "while keeping ALL sofas, tables, chairs, walls, and room decor 100% intact. If no rug is present, leave image 0 completely unchanged. Photorealistic photo, no text."
+        )
+    elif furniture_type_he in ("מראה", "תמונה / ציור לקיר"):
+        is_floor_mirror = furniture_type_he == "מראה" and (
+            any(t in blob for t in ("גוף", "עומדת", "רצפה", "מלאה")) or (max_cm is not None and max_cm >= 140.0)
+        )
+        if is_floor_mirror:
+            eff_ftype = "tall full-length mirror"
+            geo_hint = (
+                " MIRROR PLACEMENT RULE: Place this full-length mirror leaning naturally against an open wall section (or wall-mounted vertically) in image 0, "
+                "with realistic soft reflection of image 0's room — NEVER erase sofas, beds, or consoles."
+            )
+        else:
+            geo_hint = (
+                f" WALL-MOUNTED PLACEMENT RULE: Hang this {base_ftype_en} cleanly flat on an open wall at realistic eye level in image 0 (above a sofa, bed, or empty wall). "
+                "NEVER place wall art/mirrors on the floor and NEVER remove sofas, beds, TVs, or tables below."
+            )
+        erase_prompt = (
+            f"In image 0, if an existing {base_ftype_en} is hanging on the main wall, remove ONLY that old wall piece to reveal clean continuous wall paint, "
+            "keeping ALL floor furniture (sofas, beds, consoles, tables, lamps) 100% intact. If none is present, leave image 0 unchanged. Photorealistic photo, no text."
+        )
+    elif furniture_type_he == "מנורה / גוף תאורה":
+        geo_hint = (
+            " LIGHTING PLACEMENT RULE: Match the exact mounting style of the light fixture in image 1 — hang from the ceiling if it is a pendant/chandelier, "
+            "stand on the floor in a corner if it is a floor lamp, or rest cleanly on an existing side table/nightstand if it is a table lamp. "
+            "NEVER put a ceiling chandelier on the floor or remove existing sofas/beds/tables."
+        )
+        erase_prompt = (
+            "In image 0, remove ONLY an existing light fixture of the same type if present, keeping ALL furniture, walls, floor, and decor 100% intact. "
+            "If none is present, leave image 0 unchanged. Photorealistic photo, no text."
+        )
+    elif furniture_type_he == "טלוויזיה":
+        geo_hint = (
+            " TV PLACEMENT RULE: Place ONLY this exact television screen cleanly ON TOP OF the existing TV console/stand (or mounted neatly on the wall above it) in image 0. "
+            "KEEP the existing TV console/stand underneath 100% UNCHANGED."
+        )
+        erase_prompt = (
+            "In image 0, if an existing television screen is present, remove ONLY the old TV screen (leaving the TV console/stand underneath and the wall behind completely intact and clean). "
+            "If no TV is present, leave image 0 unchanged. Photorealistic photo, no text."
+        )
+    elif furniture_type_he in ("כיסא מחשב", "כיסאות", "כיסאות בר"):
+        geo_hint = (
+            f" SEATING PLACEMENT RULE: Place the exact {base_ftype_en} from image 1 tucked naturally in front of the existing desk / dining table / kitchen counter in image 0 "
+            "(matching the exact chair count if image 1 shows a matching set). KEEP the existing desk, dining table, or kitchen island 100% INTACT."
+        )
+        erase_prompt = (
+            f"In image 0, if existing {base_ftype_en} are present around a desk, dining table, or kitchen island, remove ONLY those old chairs/stools "
+            "while keeping the desk, dining table, kitchen island, walls, and floor 100% intact. If none are present, leave image 0 unchanged. Photorealistic photo, no text."
+        )
+
+    return eff_ftype, eff_size, geo_hint, erase_prompt
+
+
 def _run_process3_uncached_locked(
     *,
     item_id: int,
@@ -809,27 +938,15 @@ def _run_process3_uncached_locked(
     size_cls = (item.get("size_class") or "בינוני").strip()
     size_cls_en = SIZE_CLASS_EN.get(size_cls, "medium")
     base_ftype_en = FURNITURE_TYPE_EN.get(item["furniture_type"], item["furniture_type"])
-    ftype_en = base_ftype_en
 
-    # Detect narrow single/twin beds (<= 115 cm wide or youth/single title) so FLUX never gets told "size class: large"
-    # and never stretches a 90-100 cm single bed into a 200 cm king bed!
-    title_desc_blob = f"{item.get('title') or ''} {item.get('description') or ''} {dims_txt}".lower()
-    dim_nums_cm = [float(n.replace(",", ".")) for n in re.findall(r"\d+(?:[.,]\d+)?", dims_txt)]
-    dim_nums_cm = [n * 100.0 if 0.5 <= n <= 3.5 else n for n in dim_nums_cm if n > 0]
-    narrow_bed_hint = ""
-    if item["furniture_type"] == "מיטה":
-        is_single_bed = (
-            any(tok in title_desc_blob for tok in ("יחיד", "נוער", "ילדים", "מיטת יחיד", "מיטת נוער", "מיטת ילדים"))
-            or (len(dim_nums_cm) >= 2 and min(dim_nums_cm) <= 115.0)
-        )
-        if is_single_bed:
-            ftype_en = "narrow single twin bed"
-            size_cls_en = "narrow single/twin (NOT double or king)"
-            narrow_bed_hint = (
-                " CRITICAL SINGLE-BED WIDTH RULE: This is a NARROW SINGLE / TWIN bed (~90-100 cm wide — ONLY HALF the width of a double/king bed, "
-                "wide enough for ONE person only). Leave wide empty floor/rug space on the left and right sides between this narrow bed and any nightstands — "
-                "NEVER stretch or widen it to touch both nightstands!"
-            )
+    ftype_en, size_cls_en, category_geo_hint, safe_erase_prompt = _build_category_placement_and_erase_rules(
+        furniture_type_he=item["furniture_type"],
+        base_ftype_en=base_ftype_en,
+        title=item.get("title") or "",
+        description=item.get("description") or "",
+        dims_txt=dims_txt,
+        size_cls_en=size_cls_en,
+    )
 
     is_est_dims = bool(dims_txt) and ("הערכה" in dims_txt or dims_txt.startswith("~"))
     if dims_txt and not is_est_dims:
@@ -837,18 +954,18 @@ def _run_process3_uncached_locked(
             f'REAL-WORLD SCALE REFERENCE: The exact physical dimensions of this {ftype_en} are "{dims_en}" '
             f'(size class: {size_cls_en}). Render it strictly at these true-to-life centimeter proportions relative to the room in image 0 '
             "(use architectural anchors: standard ceiling height ~265 cm, interior doors ~200x80 cm, nightstands ~50-60 cm wide, standard floor tiles ~30-60 cm) "
-            f"so the item looks accurately sized in the room — neither oversized nor miniature.{narrow_bed_hint}"
+            f"so the item looks accurately sized in the room — neither oversized nor miniature.{category_geo_hint}"
         )
     elif dims_txt and is_est_dims:
         scale_guidance = (
             f'REAL-WORLD SCALE REFERENCE (approximate visual estimate): Estimated physical dimensions of this {ftype_en} are "{dims_en}" '
             f'(size class: {size_cls_en}). Render it at these realistic human-scale centimeter proportions relative to the room walls, ceiling (~265 cm), '
-            f"doors (~200x80 cm), nightstands (~50-60 cm), floor tiles (~30-60 cm), and existing furniture in image 0.{narrow_bed_hint}"
+            f"doors (~200x80 cm), nightstands (~50-60 cm), floor tiles (~30-60 cm), and existing furniture in image 0.{category_geo_hint}"
         )
     else:
         scale_guidance = (
             f'REAL-WORLD SCALE REFERENCE: Size class is "{size_cls_en}" ({size_cls}). '
-            f"Match realistic real-world proportions for a {size_cls_en} {ftype_en} relative to the room walls, ceiling (~265 cm), doors (~200 cm), and existing furniture in image 0.{narrow_bed_hint}"
+            f"Match realistic real-world proportions for a {size_cls_en} {ftype_en} relative to the room walls, ceiling (~265 cm), doors (~200 cm), and existing furniture in image 0.{category_geo_hint}"
         )
 
     if placement_hint:
@@ -1060,18 +1177,12 @@ def _run_process3_uncached_locked(
                     retries_used += 1
                     fidelity_retry_mode = "fidelity_crop_retry=true"
             elif quota_before["neurons_remaining"] >= primary_cost_est * 3:
-                # Old furniture repainted or stretched to old footprint -> cleanly erase entire old piece (incl. headboard/bedding/cushions) first!
-                erase_prompt = (
-                    f"In image 0, if an existing {base_ftype_en} is present, completely remove and erase it (its entire frame, headboard, footboard, "
-                    "mattress, bedding, pillows, cushions, shelves, drawers, doors, and legs), revealing completely empty bare wall and clean continuous "
-                    f"floor/rug behind it. If no existing {base_ftype_en} is present in image 0, leave image 0 completely unchanged. Keep the rest of the room, "
-                    "walls, floor, lighting, wall art, surrounding furniture, and any TV cleanly intact. Photorealistic interior photo, no text."
-                )
+                # Old furniture repainted or stretched to old footprint -> use category-safe erase prompt (never erases TV stand/table/sofa under rug/art)!
                 cleaned_room_bytes, _, _ = _call_cloudflare_flux_single_input(
                     account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
                     api_token=settings["CLOUDFLARE_API_TOKEN"],
                     model=settings["CLOUDFLARE_IMAGE_MODEL"],
-                    prompt=erase_prompt,
+                    prompt=safe_erase_prompt,
                     room_jpeg=room_jpeg,
                 )
                 retry_room = cleaned_room_bytes if (cleaned_room_bytes and validate_generated_image_bytes(cleaned_room_bytes)[0]) else room_jpeg

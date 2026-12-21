@@ -837,7 +837,10 @@ window.runDailyNow = async function (searchId) {
   }
 };
 
+let catalogReqSeq = 0;
+
 async function loadCatalog() {
+  const reqSeq = ++catalogReqSeq;
   const params = new URLSearchParams();
   const sid = $("filterSearchId").value;
   const site = $("filterSite").value;
@@ -851,6 +854,7 @@ async function loadCatalog() {
 
   const res = await apiFetch(`/api/catalog?${params.toString()}`);
   const items = await safeJson(res);
+  if (reqSeq !== catalogReqSeq) return; // Discard stale out-of-order response
   state.catalog = items;
   updateFavoritesCounter();
   renderCatalogGrid();
@@ -1080,13 +1084,15 @@ window.openItemModal = function (itemId) {
     const afterImg = $("compareAfterImg");
     const stageEl = $("compareStage");
     if (stageEl) stageEl.style.aspectRatio = "16 / 10";
-    beforeImg.onload = () => {
+    const applyStageRatio = () => {
       if (stageEl && beforeImg.naturalWidth && beforeImg.naturalHeight) {
         const ratio = Math.max(0.75, Math.min(1.75, beforeImg.naturalWidth / beforeImg.naturalHeight));
         stageEl.style.aspectRatio = `${ratio.toFixed(3)}`;
       }
     };
+    beforeImg.onload = applyStageRatio;
     beforeImg.src = item.room_image_path;
+    if (beforeImg.complete && beforeImg.naturalWidth) applyStageRatio();
     afterImg.src = item.staged_image_path;
     $("compareRange").value = "50";
     updateCompareSlider(50);
@@ -1335,8 +1341,9 @@ window.stageItem = async function (itemId, placementHint = "") {
       }
       showToast(niceErr, "error");
       if (btn) {
+        const curItem = state.catalog.find((x) => x.id === itemId);
         btn.disabled = false;
-        btn.textContent = "הצג לי הדמיה של המוצר בחדר שלי";
+        btn.textContent = curItem?.staged_image_path ? "צפה בהדמיה בחדר שלך" : "הצג לי הדמיה של המוצר בחדר שלי";
       }
       const catchMBtn = getActiveModalBtn();
       if (catchMBtn && catchMBtn.dataset.mode !== "download") {
@@ -1716,14 +1723,23 @@ document.addEventListener("DOMContentLoaded", async () => {
     stageItem(state.activeModalItemId, hint);
   });
 
+  $("modalPlacementHint")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      $("modalRestageHintBtn")?.click();
+    }
+  });
+
   $("compareRange").addEventListener("input", (e) => updateCompareSlider(e.target.value));
   $("btnViewSlider").addEventListener("click", () => setModalCompareView("slider"));
   $("btnViewSide").addEventListener("click", () => setModalCompareView("side"));
 
+  let distDebounceTimer = null;
   $("filterMaxDistance").addEventListener("input", (e) => {
     const val = Number(e.target.value);
     $("distValLabel").textContent = val >= 400 ? "כל הארץ" : `${val} ק"מ`;
-    loadCatalog();
+    if (distDebounceTimer) clearTimeout(distDebounceTimer);
+    distDebounceTimer = setTimeout(() => loadCatalog(), 180);
   });
   ["filterSearchId", "filterSite", "sortBy"].forEach((id) => {
     $(id).addEventListener("change", loadCatalog);

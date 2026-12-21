@@ -374,11 +374,30 @@ def extract_structured_specs(title: str, description: str) -> tuple[str, str]:
         dim_parts.append(f"{axis} {val}")
 
     if not dim_parts:
-        # Fallback for patterns like "140x200" or "120*60*75"
-        mx = re.search(r"\b(\d{2,3}(?:[.,]\d)?\s*[xX×*]\s*\d{2,3}(?:[.,]\d)?(?:\s*[xX×*]\s*\d{2,3}(?:[.,]\d)?)?)\b", blob)
+        # Fallback for patterns like "140x200", "120*60*75", "1.80x0.90", or Hebrew "200 על 100" / "1.80 על 90"
+        mx = re.search(
+            r"(?:^|[\s,(])(\d{1,3}(?:[.,]\d{1,2})?)\s*(?:[xX×*]|\s+על\s+)\s*(\d{1,3}(?:[.,]\d{1,2})?)(?:\s*(?:[xX×*]|\s+על\s+)\s*(\d{1,3}(?:[.,]\d{1,2})?))?(?=$|[\s,.;:()\-–\"'])",
+            blob,
+        )
         if mx:
-            clean_mx = re.sub(r"\s*[xX×*]\s*", "×", mx.group(1))
-            dim_parts.append(f'{clean_mx} ס"מ')
+            raw_vals = [mx.group(1), mx.group(2)] + ([mx.group(3)] if mx.group(3) else [])
+            cm_vals: list[str] = []
+            valid_mx = True
+            for rv in raw_vals:
+                try:
+                    fv = float(rv.replace(",", "."))
+                except Exception:
+                    valid_mx = False
+                    break
+                if 0.3 <= fv <= 4.0:
+                    cm_vals.append(str(int(round(fv * 100))))
+                elif 15.0 <= fv <= 420.0:
+                    cm_vals.append(str(int(round(fv))) if fv.is_integer() else rv.replace(",", "."))
+                else:
+                    valid_mx = False
+                    break
+            if valid_mx and len(cm_vals) >= 2:
+                dim_parts.append(f'{"×".join(cm_vals)} ס"מ')
 
     dimensions_text = " · ".join(dim_parts)
     # Add ס"מ suffix cleanly if dimensions are bare numbers >= 15 without an explicit unit
