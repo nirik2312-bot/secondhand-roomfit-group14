@@ -1596,6 +1596,91 @@ def test_rescued_israeli_towns_and_flux_prompt_length_guard():
     assert len(captured_data["prompt"]) <= 2900
 
 
+def test_cloudflare_real_429_daily_quota_syncs_immediately_and_preserves_cache(isolated_env, monkeypatch):
+    """Real Cloudflare 429 daily-allocation error fails fast (0 retries, 0 fallback, 0 quarantine), syncs quota to 0, and keeps cached items working."""
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acc-test")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "tok-test")
+    sid = _seed_search(isolated_env["uploads"], isolated_env["db"])
+    prod_file = isolated_env["uploads"] / "prod_qsync.png"
+    prod_file.write_bytes(_make_sample_image((30, 50, 70), (210, 200, 190), size=(512, 384)))
+
+    with db.get_conn(isolated_env["db"]) as conn:
+        id_cached = int(
+            conn.execute(
+                """
+                INSERT INTO catalog_items (
+                    search_id, source_site, title, city, listing_url, url_hash,
+                    image_url, description, item_condition, size_class,
+                    distance_km, estimated_delivery_ils, total_cost_ils, fit_score, created_at
+                ) VALUES (?, 'למסירה', 'שידה שמורה', 'באר שבע',
+                          'https://lemesira.co.il/listings/qsync-1', 'hqsync1',
+                          '/media/uploads/prod_qsync.png', 'שידה', 'טוב', 'בינוני', 0.0, 120, 120, 90, ?)
+                """,
+                (sid, db.utc_now_iso()),
+            ).lastrowid
+        )
+        id_new = int(
+            conn.execute(
+                """
+                INSERT INTO catalog_items (
+                    search_id, source_site, title, city, listing_url, url_hash,
+                    image_url, description, item_condition, size_class,
+                    distance_km, estimated_delivery_ils, total_cost_ils, fit_score, created_at
+                ) VALUES (?, 'למסירה', 'שידה חדשה', 'באר שבע',
+                          'https://lemesira.co.il/listings/qsync-2', 'hqsync2',
+                          '/media/uploads/prod_qsync.png', 'שידה', 'טוב', 'בינוני', 0.0, 120, 120, 90, ?)
+                """,
+                (sid, db.utc_now_iso()),
+            ).lastrowid
+        )
+
+    # First stage item 1 cleanly so it is cached
+    good_png = _make_sample_image((40, 120, 180), (220, 190, 110), size=(512, 384))
+    with patch.object(process3_stager, "_call_cloudflare_flux_once", return_value=(good_png, 200, "OK")):
+        r1 = process3_stager.run_process3_stage_item(
+            id_cached, db_path=isolated_env["db"], staged_dir=isolated_env["staged"]
+        )
+    assert r1["ok"] is True and r1["cache_hit"] is False
+
+    # Now simulate real Cloudflare 429 daily 10,000-Neuron exhaustion on item 2
+    cf_calls = []
+    quota_err = 'CF_HTTP_429:{"errors":[{"message":"AiError: you have used up your daily free allocation of 10,000 neurons"}]}'
+
+    def fake_429(**kw):
+        cf_calls.append(kw["model"])
+        return None, 429, quota_err
+
+    with patch.object(process3_stager, "_call_cloudflare_flux_once", side_effect=fake_429):
+        r2 = process3_stager.run_process3_stage_item(
+            id_new, db_path=isolated_env["db"], staged_dir=isolated_env["staged"]
+        )
+    assert r2["ok"] is False
+    assert r2["error_code"] == "DAILY_QUOTA_EXHAUSTED"
+    assert len(cf_calls) == 1  # Failed fast on Attempt 1: ZERO retries & ZERO 9b fallback!
+    assert r2["quota"]["neurons_remaining"] == 0
+    assert r2["quota"]["remaining"] == 0
+    assert r2["quota"]["alert_active"] is True
+
+    # Must NOT have polluted Quarantine with valid furniture items
+    with db.get_conn(isolated_env["db"]) as conn:
+        q_cnt = conn.execute("SELECT COUNT(*) FROM quarantine").fetchone()[0]
+    assert q_cnt == 0
+
+    # Subsequent uncached call MUST be blocked locally with ZERO Cloudflare HTTP calls!
+    with patch.object(process3_stager, "_call_cloudflare_flux_once", side_effect=AssertionError("Must not call CF!")):
+        r3 = process3_stager.run_process3_stage_item(
+            id_new, db_path=isolated_env["db"], staged_dir=isolated_env["staged"]
+        )
+        assert r3["ok"] is False and r3["error_code"] == "DAILY_QUOTA_EXHAUSTED"
+
+        # AND cached item 1 MUST STILL SERVE INSTANTLY AT 0 COST!
+        r_cache = process3_stager.run_process3_stage_item(
+            id_cached, db_path=isolated_env["db"], staged_dir=isolated_env["staged"]
+        )
+        assert r_cache["ok"] is True and r_cache["cache_hit"] is True and r_cache["provider_used"] == "cache"
+
+
+
 
 
 

@@ -53,6 +53,22 @@ from app.mailer import notify_quota_warning
 TRANSIENT_HTTP_CODES = {408, 429, 500, 502, 503, 504}
 BACKOFF_SECONDS = (2, 5)  # 3 total attempts: attempt 1 -> wait 2s -> attempt 2 -> wait 5s -> attempt 3
 
+
+def _is_cf_daily_quota_error(err_text: str) -> bool:
+    """Detects Cloudflare Workers AI permanent daily 10,000-Neuron exhaustion (NOT a transient 2s rate-limit)."""
+    low = (err_text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "daily free allocation",
+            "10,000 neurons",
+            "10000 neurons",
+            "daily limit",
+            "4006",
+            "3036",
+        )
+    )
+
 FURNITURE_TYPE_EN: dict[str, str] = {
     "ספה": "sofa / couch",
     "כורסה": "armchair",
@@ -301,7 +317,7 @@ def _call_cloudflare_flux_single_input(
     try:
         resp = requests.post(url, headers=headers, files=files, data=data, timeout=75)
         if resp.status_code != 200:
-            return None, resp.status_code, f"CF_ERASE_HTTP_{resp.status_code}"
+            return None, resp.status_code, f"CF_ERASE_HTTP_{resp.status_code}:{resp.text[:180]}"
         ctype = (resp.headers.get("Content-Type") or "").lower()
         if "image/" in ctype:
             return resp.content, 200, "OK"
@@ -681,6 +697,8 @@ def get_quota_status(db_path: Path | None = None) -> dict[str, Any]:
     images_used = int(usage["images_used"])
 
     neurons_used = primary_used * primary_cost + fallback_used * fallback_cost
+    if usage.get("cloudflare_exhausted"):
+        neurons_used = max(neurons_used, daily_neurons_limit)
     neurons_remaining = max(0, daily_neurons_limit - neurons_used)
     daily_limit = max(1, daily_neurons_limit // primary_cost)
     remaining = neurons_remaining // primary_cost
@@ -1186,6 +1204,7 @@ def _run_process3_uncached_locked(
     primary_cost_est = max(1, int(settings["NEURONS_PER_PRIMARY_IMAGE"]))
     proactive_erased_room: Optional[bytes] = None
     proactive_erase_used = False
+    cf_quota_exhausted = False
     non_proactive_cats = {"שטיח", "מראה", "תמונה / ציור לקיר", "מנורה / גוף תאורה", "טלוויזיה"}
 
     if (
@@ -1194,21 +1213,24 @@ def _run_process3_uncached_locked(
         and item["furniture_type"] not in non_proactive_cats
         and quota_before["neurons_remaining"] >= primary_cost_est * 2
     ):
-        er_bytes, _, _ = _call_cloudflare_flux_single_input(
+        er_bytes, _, er_err = _call_cloudflare_flux_single_input(
             account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
             api_token=settings["CLOUDFLARE_API_TOKEN"],
             model=settings["CLOUDFLARE_IMAGE_MODEL"],
             prompt=targeted_erase_prompt,
             room_jpeg=room_jpeg,
         )
-        primary_calls_made += 1
         if er_bytes and validate_generated_image_bytes(er_bytes)[0]:
+            primary_calls_made += 1
             proactive_erased_room = er_bytes
             proactive_erase_used = True
+        elif _is_cf_daily_quota_error(er_err):
+            cf_quota_exhausted = True
+            errors.append(f"cf_proactive_quota:{er_err}")
 
     stage_input_room = proactive_erased_room if proactive_erased_room is not None else room_jpeg
 
-    if cf_ready:
+    if cf_ready and not cf_quota_exhausted:
         for attempt in range(3):
             img_bytes, status_code, err = _call_cloudflare_flux_once(
                 account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
@@ -1224,16 +1246,19 @@ def _run_process3_uncached_locked(
                 primary_calls_made += 1
                 break
             errors.append(f"cf_primary_try{attempt + 1}:{err}")
+            if _is_cf_daily_quota_error(err):
+                cf_quota_exhausted = True
+                break
             if status_code in TRANSIENT_HTTP_CODES and attempt < 2:
                 retries_used += 1
                 sleep_fn(BACKOFF_SECONDS[attempt])
             else:
                 break
-    else:
+    elif not cf_ready:
         errors.append("NO_CLOUDFLARE_CREDENTIALS")
 
     # STEP 3: FALLBACK PROVIDER (Cloudflare FLUX.2 Klein 9B, only if remaining daily Neurons cover fallback_cost)
-    if generated_bytes is None and cf_ready:
+    if generated_bytes is None and cf_ready and not cf_quota_exhausted:
         fb_model = settings["CLOUDFLARE_FALLBACK_MODEL"]
         if fb_model and fb_model != settings["CLOUDFLARE_IMAGE_MODEL"]:
             if quota_before["neurons_remaining"] < fallback_cost:
@@ -1255,6 +1280,8 @@ def _run_process3_uncached_locked(
                     fallback_calls_made += 1
                 else:
                     errors.append(f"cf_fallback:{fb_err}")
+                    if _is_cf_daily_quota_error(fb_err):
+                        cf_quota_exhausted = True
 
     if generated_bytes is None and settings["ENABLE_GEMINI_IMAGE"] and settings["GEMINI_API_KEY"]:
         gem_bytes, _, gem_err = _call_gemini_image_once(
@@ -1269,6 +1296,30 @@ def _run_process3_uncached_locked(
             provider_used = "gemini_image_fallback"
         else:
             errors.append(f"gemini_fallback:{gem_err}")
+
+    if generated_bytes is None and cf_quota_exhausted:
+        # Live Cloudflare 10,000-Neuron daily limit reached -> sync local quota state immediately (0 retries, no quarantine pollution)
+        log_audit(
+            run_id=run_id,
+            search_id=item["search_id"],
+            process_name="Process3_RoomStaging",
+            trigger_source="ui_button_click",
+            status="QUOTA_EXHAUSTED",
+            provider_used="cloudflare_quota_sync",
+            retries_used=retries_used,
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+            details=" | ".join(errors)[:500],
+            db_path=db_path,
+        )
+        quota_synced = _check_and_fire_quota_alert(db_path=db_path)
+        if db_path is None:
+            backup_db_to_cloud()
+        return {
+            "ok": False,
+            "error": "מכסת ההדמיות היומית הסתיימה להיום – היא מתחדשת אוטומטית ב-02:00 בלילה. הדמיות שכבר נוצרו ממשיכות להיטען כרגיל.",
+            "error_code": "DAILY_QUOTA_EXHAUSTED",
+            "quota": quota_synced,
+        }
 
     if generated_bytes is None:
         add_quarantine(

@@ -965,12 +965,12 @@ def extract_attributes_with_gemini(
                 "responseMimeType": "application/json",
             },
         }
-        models_to_try = get_ordered_gemini_models(model)[:4]
+        models_to_try = get_ordered_gemini_models(model)[:3]
         last_err = "fallback_parse_error"
         for idx, cand_model in enumerate(models_to_try):
             cand_url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand_model}:generateContent?key={api_key}"
             is_last = idx == len(models_to_try) - 1
-            step_timeout = req_timeout if is_last else min(req_timeout, 11)
+            step_timeout = min(req_timeout, 12) if is_last else min(req_timeout, 8)
             try:
                 resp = _pooled_post(cand_url, json=payload, timeout=step_timeout)
                 if resp.status_code in (404, 408, 429, 500, 502, 503, 504):
@@ -1005,10 +1005,10 @@ def extract_attributes_with_gemini(
                 continue
         return None, last_err
 
-    parsed, err_code = _invoke_gemini(full_parts, 24 if extra_b64s else 20)
+    parsed, err_code = _invoke_gemini(full_parts, 14 if extra_b64s else 12)
     # Graceful degradation: if multi-image payload failed (non-429), retry cleanly with primary image(s) only!
     if parsed is None and extra_b64s and err_code != "fallback_http_429":
-        parsed, err_code = _invoke_gemini(base_parts, 18)
+        parsed, err_code = _invoke_gemini(base_parts, 12)
 
     if parsed is None:
         return _deterministic_heuristic_extract(title, description, furniture_type), err_code

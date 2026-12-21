@@ -45,7 +45,7 @@ def clear_gemini_model_cooldowns() -> None:
 
 
 def get_ordered_gemini_models(primary_model: str) -> list[str]:
-    """Returns deduplicated model list placing currently-healthy models first and cooling-down models last."""
+    """Returns deduplicated model list, skipping cooling-down models whenever >= 2 healthy models are available."""
     raw: list[str] = []
     for m in (primary_model, *GEMINI_VISION_FALLBACK_MODELS):
         name = (m or "").strip()
@@ -55,6 +55,8 @@ def get_ordered_gemini_models(primary_model: str) -> list[str]:
     with _GEMINI_HEALTH_LOCK:
         healthy = [m for m in raw if _GEMINI_MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now]
         cooling = [m for m in raw if _GEMINI_MODEL_COOLDOWN_UNTIL.get(m, 0.0) > now]
+    if len(healthy) >= 2:
+        return healthy
     return healthy + cooling
 
 

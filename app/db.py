@@ -296,10 +296,10 @@ def get_daily_image_usage(
     with get_conn(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT provider_used, cache_hit, details, created_at
+            SELECT provider_used, cache_hit, status, details, created_at
             FROM pipeline_audit_log
             WHERE process_name = 'Process3_RoomStaging'
-              AND status = 'SUCCESS'
+              AND status IN ('SUCCESS', 'QUOTA_EXHAUSTED')
             """
         ).fetchall()
         alert_row = conn.execute(
@@ -310,6 +310,7 @@ def get_daily_image_usage(
     primary_used = 0
     fallback_used = 0
     cache_hits_saved = 0
+    cloudflare_exhausted = False
     for r in rows:
         raw_ts = (r["created_at"] or "").strip()
         try:
@@ -320,6 +321,10 @@ def get_daily_image_usage(
         except Exception:
             row_utc_day = raw_ts[:10]
         if row_utc_day != day_key:
+            continue
+        if (r["status"] or "") == "QUOTA_EXHAUSTED":
+            if (r["provider_used"] or "") == "cloudflare_quota_sync":
+                cloudflare_exhausted = True
             continue
         if int(r["cache_hit"] or 0) == 1:
             cache_hits_saved += 1
@@ -350,6 +355,7 @@ def get_daily_image_usage(
         "fallback_used": fallback_used,
         "images_used": total_used,
         "cache_hits_saved": cache_hits_saved,
+        "cloudflare_exhausted": cloudflare_exhausted,
         "already_alerted": bool(alert_row),
     }
 
