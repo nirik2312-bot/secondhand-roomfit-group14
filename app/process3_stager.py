@@ -336,6 +336,62 @@ def _crop_item_by_box(item_jpeg: bytes, box_1000: Any) -> bytes:
         return item_jpeg
 
 
+def _isolate_target_furniture_crop(
+    *,
+    item_jpeg: bytes,
+    furniture_type_en: str,
+    visual_spec_en: str,
+) -> tuple[bytes, bool]:
+    """
+    Zero-Neuron Pre-Staging Target Isolation using free Gemini 3.1 Flash-Lite Vision.
+    If the seller's listing photo is a wide-angle or combo-room photo (e.g., a coffee table surrounded
+    by a large sofa, brick wall, and rug), tightly crops ONLY the target furniture piece BEFORE Pass 1
+    so FLUX.2 never leaks the seller's room or secondary furniture into the user's room.
+    Fails open (returns original item_jpeg, False) on any API/key error or close-up single-item photo.
+    """
+    settings = get_settings()
+    api_key = settings["GEMINI_API_KEY"]
+    if not api_key or api_key == "test-fake-key":
+        return item_jpeg, False
+    model = settings["GEMINI_TEXT_MODEL"]
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    try:
+        item_b64 = base64.b64encode(_to_jpeg_bytes(item_jpeg, max_dim=512)).decode("ascii")
+        iso_prompt = (
+            f"Inspect this secondhand listing photo for the target {furniture_type_en} ({visual_spec_en}).\n"
+            "Return strict JSON only:\n"
+            f'- "needs_crop": true ONLY if the target {furniture_type_en} occupies less than ~55% of the photo because the photo shows a wide room background or other prominent furniture (like a sofa, brick wall, windows, dining set, or rug) that could confuse an image editor; false if the target piece already fills most of the frame.\n'
+            f'- "target_box_1000": [ymin, xmin, ymax, xmax] integers in 0..1000 tightly bounding ONLY the single {furniture_type_en} (excluding adjacent sofas, rugs, and walls), or null if needs_crop is false.'
+        )
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": iso_prompt},
+                        {"inline_data": {"mime_type": "image/jpeg", "data": item_b64}},
+                    ]
+                }
+            ],
+            "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
+        }
+        resp = requests.post(url, json=payload, timeout=10)
+        if resp.status_code != 200:
+            return item_jpeg, False
+        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        if text.startswith("```"):
+            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
+        parsed = json.loads(text)
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            parsed = parsed[0]
+        if not isinstance(parsed, dict) or not parsed.get("needs_crop"):
+            return item_jpeg, False
+        box = parsed.get("target_box_1000")
+        cropped = _crop_item_by_box(item_jpeg, box)
+        return cropped, (cropped != item_jpeg)
+    except Exception:
+        return item_jpeg, False
+
+
 def _verify_staging_fidelity_with_gemini(
     *,
     room_jpeg: bytes,
@@ -368,8 +424,9 @@ def _verify_staging_fidelity_with_gemini(
             f"- Image 2 is a secondhand LISTING PHOTO showing a {furniture_type_en} ({visual_spec_en}).\n"
             f"- Image 3 is the AI-STAGED OUTPUT that must show ONLY the {furniture_type_en} from Image 2 placed inside the USER'S ROOM from Image 1.\n"
             "Inspect BOTH checks strictly and return JSON only:\n"
-            '- "room_preserved": true if Image 3 is clearly the USER\'S room from Image 1 (same walls, floor, decor, room layout); '
-            "false if Image 3 copied the seller's room, brick/walls, rug, sofa, or other extra furniture from Image 2 instead of keeping Image 1's room.\n"
+            '- "room_preserved": true ONLY if Image 3 is 100% the USER\'S room from Image 1 (same plain walls, windows/lack of windows, floor, TV/decor); '
+            "MUST be false if ANY seller wall texture (brick/sliding doors/windows), rug, sofa, or secondary furniture from Image 2 leaked into Image 3, "
+            "even if some of the user's floor or foreground objects were kept.\n"
             '- "product_faithful": true if the placed furniture in Image 3 clearly matches the target furniture in Image 2 in structure, '
             "section/column/drawer/door/shelf count, silhouette, width proportions, and main colors; false if it merely repainted an old stand from Image 1 "
             "with wrong compartments/sections, dropped columns/drawers, or looks like a different piece.\n"
@@ -791,6 +848,13 @@ def _run_process3_uncached_locked(
     retries_used = 0
     errors: list[str] = []
 
+    # Pre-staging 0-Neuron isolation crop for wide/combo listing photos (e.g. "ספה ושולחן")
+    item_jpeg, pre_cropped = _isolate_target_furniture_crop(
+        item_jpeg=item_jpeg,
+        furniture_type_en=ftype_en,
+        visual_spec_en=visual_spec_en,
+    )
+
     # STEP 2: PRIMARY PROVIDER (Cloudflare Workers AI FLUX.2 Klein 4B - 100% Free, 10,000 Neurons/day)
     # 3 attempts with Exponential Backoff (2s -> 5s) on transient errors
     cf_ready = bool(settings["CLOUDFLARE_ACCOUNT_ID"] and settings["CLOUDFLARE_API_TOKEN"])
@@ -1030,7 +1094,11 @@ def _run_process3_uncached_locked(
         items_in=1,
         items_approved=1,
         duration_ms=duration_ms,
-        details=f"item_id={item_id}, file={cache_filename}" + (f", {fidelity_retry_mode}" if fidelity_retry_mode else ""),
+        details=(
+            f"item_id={item_id}, file={cache_filename}"
+            + (", pre_cropped=true" if pre_cropped else "")
+            + (f", {fidelity_retry_mode}" if fidelity_retry_mode else "")
+        ),
         db_path=db_path,
     )
 

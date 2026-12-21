@@ -1291,5 +1291,21 @@ def test_process3_room_swapped_triggers_crop_retry(isolated_env, monkeypatch):
     assert res["quota"]["primary_used"] == 2
 
 
+def test_crop_item_by_box_bounds_and_padding():
+    raw = _make_sample_image((100, 120, 140), (200, 180, 160), size=(800, 600))
+    # Valid sub-region crop (coffee table in middle of wide room photo) -> shrinks dimensions cleanly
+    cropped = process3_stager._crop_item_by_box(raw, [500, 250, 750, 750])
+    assert cropped != raw
+    from PIL import Image
+    import io as _io
+    with Image.open(_io.BytesIO(cropped)) as im:
+        assert 200 <= im.size[0] < 600
+        assert 100 <= im.size[1] < 350
+    # Full-frame box (>80% area) or invalid box -> returns original untouched
+    assert process3_stager._crop_item_by_box(raw, [10, 10, 990, 990]) == raw
+    assert process3_stager._crop_item_by_box(raw, [900, 900, 100, 100]) == raw
+
+
+
 
 
