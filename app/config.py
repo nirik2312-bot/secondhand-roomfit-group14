@@ -18,11 +18,10 @@ PROMPTS_DIR = BASE_DIR / "app" / "prompts"
 for _d in (DATA_DIR, UPLOADS_DIR, STAGED_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
-# Verified live free-tier Gemini Vision models in failover priority order.
-# If the primary model hits 503/429/404/Timeout, we fail over immediately and cool it down for 180s.
+# Verified live free-tier Gemini Vision models in distinct-bucket failover order (no redundant aliases).
+# If a model hits 503/429/404/Timeout, we fail over immediately and cool it down.
 GEMINI_VISION_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-3.5-flash-lite",
-    "gemini-flash-lite-latest",
     "gemini-3-flash-preview",
     "gemini-3.6-flash",
     "gemini-3.1-flash-lite",
@@ -35,8 +34,9 @@ _GEMINI_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
 def mark_gemini_model_unhealthy(model: str, cooldown_s: float = 180.0) -> None:
     if not model:
         return
+    eff_cd = max(600.0, float(cooldown_s)) if model == "gemini-3.1-flash-lite" else max(5.0, float(cooldown_s))
     with _GEMINI_HEALTH_LOCK:
-        _GEMINI_MODEL_COOLDOWN_UNTIL[model] = time.monotonic() + max(5.0, float(cooldown_s))
+        _GEMINI_MODEL_COOLDOWN_UNTIL[model] = time.monotonic() + eff_cd
 
 
 def clear_gemini_model_cooldowns() -> None:

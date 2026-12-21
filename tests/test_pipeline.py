@@ -1553,6 +1553,50 @@ def test_gemini_vision_automatic_model_failover_and_cooldown(monkeypatch):
         app_config.clear_gemini_model_cooldowns()
 
 
+def test_rescued_israeli_towns_and_flux_prompt_length_guard():
+    """Verifies newly added Israeli towns normalize cleanly with Haversine km AND FLUX.2 prompt stays <= 2900 chars."""
+    from app import cities
+
+    for raw_loc, expected in [
+        ("במבשרת ציון", "מבשרת ציון"),
+        ("בהר גילה", "הר גילה"),
+        ("במעין צבי", "מעיין צבי"),
+        ("בבני דרור", "בני דרור"),
+        ("באלונים", "אלונים"),
+        ("נצרת עילית", "נוף הגליל"),
+    ]:
+        norm = cities.normalize_city(raw_loc)
+        assert norm == expected, f"{raw_loc} -> {norm}"
+        km = cities.haversine_km("באר שבע", norm)
+        assert km is not None and 20.0 < km < 250.0
+
+    # Verify Cloudflare FLUX.2 prompt safety cap prevents HTTP 400 on long prompts
+    captured_data: dict[str, str] = {}
+
+    class _FakeCFResp:
+        status_code = 200
+        headers = {"Content-Type": "image/png"}
+        content = _make_sample_image()
+
+    def fake_cf_post(url, headers=None, files=None, data=None, timeout=None):
+        captured_data.update(data or {})
+        return _FakeCFResp()
+
+    huge_prompt = "Edit room " + ("extra detail " * 400)
+    with patch.object(process3_stager.requests, "post", side_effect=fake_cf_post):
+        out, code, _ = process3_stager._call_cloudflare_flux_once(
+            account_id="acc",
+            api_token="tok",
+            model="@cf/black-forest-labs/flux-2-klein-4b",
+            prompt=huge_prompt,
+            room_jpeg=_make_sample_image(),
+            item_jpeg=_make_sample_image(),
+        )
+    assert code == 200 and out is not None
+    assert len(captured_data["prompt"]) <= 2900
+
+
+
 
 
 

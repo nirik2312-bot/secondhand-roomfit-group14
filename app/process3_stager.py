@@ -246,8 +246,10 @@ def _call_cloudflare_flux_once(
     except Exception:
         out_w, out_h = 1024, 768
 
+    # Safe prompt cap keeps Cloudflare FLUX.2 Klein 4B well below maxLength (prevents HTTP 400 fallback burn!)
+    safe_prompt = " ".join((prompt or "").split())[:2900]
     data: dict[str, str] = {
-        "prompt": prompt,
+        "prompt": safe_prompt,
         "width": str(out_w),
         "height": str(out_h),
     }
@@ -448,6 +450,7 @@ def _analyze_scene_before_staging(
         "tv_on_old_furniture": False,
         "preserve_items_en": "",
         "item_visual_spec_en": "",
+        "seller_clutter_to_omit": "",
         "needs_crop": False,
         "target_box_1000": None,
         "gemini_model": "",
@@ -464,6 +467,7 @@ def _analyze_scene_before_staging(
             f'- "tv_on_old_furniture": true ONLY if Image 1 shows a television screen resting directly on top of (or mounted right above) the existing {base_ftype_en} being replaced; else false.\n'
             '- "preserve_items": short list of 3-5 prominent surrounding objects in Image 1 that MUST stay completely untouched (e.g. ["large black flat-screen TV", "black piano keyboard on left", "acoustic guitar on wall"]).\n'
             f'- "item_visual_spec_en": concise 1-sentence ENGLISH structural blueprint (max 230 chars) of the exact {base_ftype_en} in Image 2 going STRICTLY LEFT-TO-RIGHT: exact column/section count, exact left-to-right arrangement of drawers/doors/open shelves, hardware/handles, step/rail heights, legs/flush base, material and colors.\n'
+            '- "seller_clutter_to_omit": concise comma-separated list of any loose non-furniture objects sitting ON TOP OF or INSIDE the target piece in Image 2 that MUST NOT be copied (e.g. "black subwoofer speaker, soundbar, tablet, toys, fiber router, books"); empty string "" if none.\n'
             f'- "needs_crop": true ONLY if the target {base_ftype_en} in Image 2 occupies LESS than ~45% of Image 2 because Image 2 is a wide multi-furniture room shot (e.g. a coffee table surrounded by a big sofa and brick wall); false if the target piece already fills most of Image 2.\n'
             f'- "target_box_1000": [ymin, xmin, ymax, xmax] integers in 0..1000 tightly bounding ONLY the single {base_ftype_en} in Image 2, or null if needs_crop is false.'
         )
@@ -484,11 +488,18 @@ def _analyze_scene_before_staging(
             if isinstance(preserve_raw, list)
             else str(preserve_raw or "").strip()[:180]
         )
+        clutter_raw = parsed.get("seller_clutter_to_omit")
+        clutter_str = (
+            ", ".join(str(x).strip() for x in clutter_raw if str(x).strip())[:140]
+            if isinstance(clutter_raw, list)
+            else str(clutter_raw or "").strip()[:140]
+        )
         return {
             "existing_same_type": bool(parsed.get("existing_same_type", False)),
             "tv_on_old_furniture": bool(parsed.get("tv_on_old_furniture", False)),
             "preserve_items_en": preserve_str,
             "item_visual_spec_en": str(parsed.get("item_visual_spec_en") or "").strip()[:240],
+            "seller_clutter_to_omit": clutter_str,
             "needs_crop": bool(parsed.get("needs_crop", False)),
             "target_box_1000": _normalize_box_1000(parsed.get("target_box_1000")),
             "gemini_model": gem_model,
@@ -1136,16 +1147,21 @@ def _run_process3_uncached_locked(
 
     preserve_en = scene_info.get("preserve_items_en") or ""
     tv_on_old = bool(scene_info.get("tv_on_old_furniture"))
+    seller_clutter = (scene_info.get("seller_clutter_to_omit") or "").strip()
     pre_gem_model = (scene_info.get("gemini_model") or "").strip()
     if preserve_en:
         prompt += (
-            f"\nMANDATORY ROOM OBJECTS IN image 0 TO KEEP 100% INTACT & VISIBLE: {preserve_en}. "
-            "NEVER erase, hide, or grey out any of these user items."
+            f"\nKEEP 100% INTACT IN image 0: {preserve_en}. "
+            "NEVER remove or grey out any of these user items."
         )
     if tv_on_old:
         prompt += (
-            f" CRITICAL TV RULE: Keep the user's exact black flat-screen TV from image 0 resting cleanly ON TOP OF / DIRECTLY ABOVE the new {ftype_en} "
-            "(dark reflective screen intact, NEVER delete the TV and NEVER copy any soundbar or speakers from image 1!)."
+            f" TV RULE: Keep the user's black flat-screen TV from image 0 resting cleanly ON TOP OF / ABOVE the new {ftype_en} "
+            "(dark screen intact, never copy seller speakers/soundbars)."
+        )
+    if seller_clutter:
+        prompt += (
+            f"\nOMIT SELLER CLUTTER FROM image 1 (render bare empty wood/shelf surfaces instead): {seller_clutter}."
         )
 
     # Build targeted erase prompt that puts TV & surrounding object preservation RIGHT AT THE BEGINNING
@@ -1335,6 +1351,8 @@ def _run_process3_uncached_locked(
         fidelity_flags.append(f"pre_gem={pre_gem_model}")
     if proactive_erase_used:
         fidelity_flags.append("proactive_erase_insert=true")
+    if errors:
+        fidelity_flags.append(f"primary_err={errors[0][:120]}")
 
     neurons_spent_so_far = primary_calls_made * primary_cost_est + fallback_calls_made * fallback_cost
     neurons_left_now = max(0, quota_before["neurons_remaining"] - neurons_spent_so_far)
