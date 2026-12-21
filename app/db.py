@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -322,14 +323,19 @@ def get_daily_image_usage(
             continue
         if int(r["cache_hit"] or 0) == 1:
             cache_hits_saved += 1
-        elif "fallback" in (r["provider_used"] or "").lower():
-            fallback_used += 1
-        elif "9b_escalated" in (r["provider_used"] or "").lower() or "fidelity_9b_escalated=true" in (r["details"] or ""):
-            primary_used += 3
-            fallback_used += 1
         else:
             det = r["details"] or ""
-            if "fidelity_erase_retry=true" in det:
+            pm = re.search(r"p_calls=(\d+)", det)
+            fm = re.search(r"fb_calls=(\d+)", det)
+            if pm or fm:
+                primary_used += int(pm.group(1)) if pm else 0
+                fallback_used += int(fm.group(1)) if fm else 0
+            elif "fallback" in (r["provider_used"] or "").lower():
+                fallback_used += 1
+            elif "9b_escalated" in (r["provider_used"] or "").lower() or "fidelity_9b_escalated=true" in det:
+                primary_used += 3
+                fallback_used += 1
+            elif "fidelity_erase_retry=true" in det:
                 primary_used += 3
             elif "fidelity_crop_retry=true" in det:
                 primary_used += 2

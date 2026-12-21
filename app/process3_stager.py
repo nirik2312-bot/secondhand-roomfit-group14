@@ -342,57 +342,146 @@ def _crop_item_by_box(item_jpeg: bytes, box_1000: Any) -> bytes:
         return item_jpeg
 
 
+def _call_gemini_json_with_retry(
+    *,
+    parts: list[dict[str, Any]],
+    timeout: int = 18,
+    max_attempts: int = 3,
+) -> Optional[dict[str, Any]]:
+    """Resilient zero-Neuron Gemini Vision JSON caller with retry on transient 429/500/502/503/504/Timeout."""
+    settings = get_settings()
+    api_key = settings["GEMINI_API_KEY"]
+    if not api_key or api_key == "test-fake-key":
+        return None
+    model = settings["GEMINI_TEXT_MODEL"]
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
+    }
+    for attempt in range(max_attempts):
+        try:
+            resp = requests.post(url, json=payload, timeout=timeout)
+            if resp.status_code in TRANSIENT_HTTP_CODES and attempt < max_attempts - 1:
+                time.sleep(1.2 * (attempt + 1))
+                continue
+            if resp.status_code != 200:
+                return None
+            cand_parts = resp.json().get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            text = next((str(p["text"]).strip() for p in cand_parts if isinstance(p, dict) and p.get("text")), "")
+            if not text:
+                return None
+            if text.startswith("```"):
+                text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
+            if not text.startswith(("{", "[")) and "{" in text and "}" in text:
+                text = text[text.find("{") : text.rfind("}") + 1]
+            parsed = json.loads(text)
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                parsed = parsed[0]
+            return parsed if isinstance(parsed, dict) else None
+        except requests.Timeout:
+            if attempt < max_attempts - 1:
+                time.sleep(1.0)
+                continue
+            return None
+        except Exception:
+            return None
+    return None
+
+
+def _analyze_scene_before_staging(
+    *,
+    room_jpeg: bytes,
+    item_jpeg: bytes,
+    base_ftype_en: str,
+    visual_spec_en: str,
+) -> dict[str, Any]:
+    """
+    Zero-Neuron Pre-Staging Scene Analyzer (Gemini Vision):
+    1. Detects if Image 1 (user's room) ALREADY contains an existing furniture piece of the same type to replace
+       -> triggers proactive Erase-Then-Insert directly (prevents old-furniture repainting AND saves 33% Neurons!).
+    2. Inventories major surrounding room items (especially any TV sitting on top of the old stand, piano keyboard,
+       sofa, bed, guitar) so they are explicitly protected during erase & insert.
+    3. Detects wide multi-furniture seller room photos (e.g. "ספה ושולחן") where the target item is < 45% of the frame
+       and returns a tight crop box so seller sofas/walls never leak in.
+    """
+    default_out = {
+        "existing_same_type": False,
+        "tv_on_old_furniture": False,
+        "preserve_items_en": "",
+        "needs_crop": False,
+        "target_box_1000": None,
+    }
+    try:
+        room_b64 = base64.b64encode(_to_jpeg_bytes(room_jpeg, max_dim=512)).decode("ascii")
+        item_b64 = base64.b64encode(_to_jpeg_bytes(item_jpeg, max_dim=512)).decode("ascii")
+        pre_prompt = (
+            f"Analyze these two photos before staging a secondhand {base_ftype_en} ({visual_spec_en}).\n"
+            "- Image 1: USER'S REAL ROOM.\n"
+            "- Image 2: SELLER'S LISTING PHOTO.\n"
+            "Return strict JSON only:\n"
+            f'- "existing_same_type": true if Image 1 ALREADY contains an existing {base_ftype_en} in the room that will need to be replaced; false if the room is empty or has no existing {base_ftype_en}.\n'
+            f'- "tv_on_old_furniture": true ONLY if Image 1 shows a television screen resting directly on top of (or mounted right above) the existing {base_ftype_en} being replaced; else false.\n'
+            '- "preserve_items": short list of 3-5 prominent surrounding objects in Image 1 that MUST stay completely untouched (e.g. ["large black flat-screen TV", "black piano keyboard on left", "acoustic guitar on wall"]).\n'
+            f'- "needs_crop": true ONLY if the target {base_ftype_en} in Image 2 occupies LESS than ~45% of Image 2 because Image 2 is a wide multi-furniture room shot (e.g. a coffee table surrounded by a big sofa and brick wall); false if the target piece already fills most of Image 2.\n'
+            f'- "target_box_1000": [ymin, xmin, ymax, xmax] integers in 0..1000 tightly bounding ONLY the single {base_ftype_en} in Image 2, or null if needs_crop is false.'
+        )
+        parsed = _call_gemini_json_with_retry(
+            parts=[
+                {"text": pre_prompt},
+                {"inline_data": {"mime_type": "image/jpeg", "data": room_b64}},
+                {"inline_data": {"mime_type": "image/jpeg", "data": item_b64}},
+            ],
+            timeout=14,
+            max_attempts=2,
+        )
+        if not parsed:
+            return default_out
+        preserve_raw = parsed.get("preserve_items")
+        preserve_str = (
+            ", ".join(str(x).strip() for x in preserve_raw if str(x).strip())[:180]
+            if isinstance(preserve_raw, list)
+            else str(preserve_raw or "").strip()[:180]
+        )
+        box = parsed.get("target_box_1000")
+        box_clean = [int(v) for v in box] if isinstance(box, list) and len(box) == 4 else None
+        return {
+            "existing_same_type": bool(parsed.get("existing_same_type", False)),
+            "tv_on_old_furniture": bool(parsed.get("tv_on_old_furniture", False)),
+            "preserve_items_en": preserve_str,
+            "needs_crop": bool(parsed.get("needs_crop", False)),
+            "target_box_1000": box_clean,
+        }
+    except Exception:
+        return default_out
+
+
 def _isolate_target_furniture_crop(
     *,
     item_jpeg: bytes,
     furniture_type_en: str,
     visual_spec_en: str,
 ) -> tuple[bytes, bool]:
-    """
-    Zero-Neuron Pre-Staging Target Isolation using free Gemini 3.1 Flash-Lite Vision.
-    If the seller's listing photo is a wide-angle or combo-room photo (e.g., a coffee table surrounded
-    by a large sofa, brick wall, and rug), tightly crops ONLY the target furniture piece BEFORE Pass 1
-    so FLUX.2 never leaks the seller's room or secondary furniture into the user's room.
-    Fails open (returns original item_jpeg, False) on any API/key error or close-up single-item photo.
-    """
-    settings = get_settings()
-    api_key = settings["GEMINI_API_KEY"]
-    if not api_key or api_key == "test-fake-key":
-        return item_jpeg, False
-    model = settings["GEMINI_TEXT_MODEL"]
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    """Backward-compatible single-image crop helper."""
     try:
         item_b64 = base64.b64encode(_to_jpeg_bytes(item_jpeg, max_dim=512)).decode("ascii")
         iso_prompt = (
             f"Inspect this secondhand listing photo for the target {furniture_type_en} ({visual_spec_en}).\n"
             "Return strict JSON only:\n"
-            f'- "needs_crop": true ONLY if the target {furniture_type_en} occupies less than ~55% of the photo because the photo shows a wide room background or other prominent furniture (like a sofa, brick wall, windows, dining set, or rug) that could confuse an image editor; false if the target piece already fills most of the frame.\n'
-            f'- "target_box_1000": [ymin, xmin, ymax, xmax] integers in 0..1000 tightly bounding ONLY the single {furniture_type_en} (excluding adjacent sofas, rugs, and walls), or null if needs_crop is false.'
+            f'- "needs_crop": true ONLY if the target {furniture_type_en} occupies less than ~45% of the photo because the photo shows a wide room background or other prominent furniture (like a sofa or brick wall); false otherwise.\n'
+            f'- "target_box_1000": [ymin, xmin, ymax, xmax] integers in 0..1000 tightly bounding ONLY the single {furniture_type_en}, or null if needs_crop is false.'
         )
-        payload = {
-            "contents": [
-                {
-                    "parts": [
-                        {"text": iso_prompt},
-                        {"inline_data": {"mime_type": "image/jpeg", "data": item_b64}},
-                    ]
-                }
+        parsed = _call_gemini_json_with_retry(
+            parts=[
+                {"text": iso_prompt},
+                {"inline_data": {"mime_type": "image/jpeg", "data": item_b64}},
             ],
-            "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
-        }
-        resp = requests.post(url, json=payload, timeout=10)
-        if resp.status_code != 200:
+            timeout=12,
+            max_attempts=2,
+        )
+        if not parsed or not parsed.get("needs_crop"):
             return item_jpeg, False
-        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-        if text.startswith("```"):
-            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
-        parsed = json.loads(text)
-        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
-            parsed = parsed[0]
-        if not isinstance(parsed, dict) or not parsed.get("needs_crop"):
-            return item_jpeg, False
-        box = parsed.get("target_box_1000")
-        cropped = _crop_item_by_box(item_jpeg, box)
+        cropped = _crop_item_by_box(item_jpeg, parsed.get("target_box_1000"))
         return cropped, (cropped != item_jpeg)
     except Exception:
         return item_jpeg, False
@@ -408,78 +497,67 @@ def _verify_staging_fidelity_with_gemini(
     dims_en: str = "",
 ) -> tuple[bool, str, str, Optional[list[int]]]:
     """
-    Zero-Neuron 3-Image Post-Staging QA Gate using free Gemini 3.1 Flash-Lite Vision.
-    Verifies THREE invariants:
-      1. Room preservation (staged image is unmistakably the user's real room, NOT the seller's room/sofa/rug).
-      2. Product structural fidelity (exact compartments, drawers, doors, slat count, headboard/rail height, colors).
-      3. Physical scale accuracy (NEVER stretches a narrow single bed/small piece into a wide king bed/large piece).
+    Zero-Neuron Inventory-First 3-Image Post-Staging QA Gate (Gemini Vision with 503/429/Timeout retry).
+    Forces structured counting & object inventory BEFORE verdicts so Flash-Lite catches:
+      1. Missing major room objects (e.g., user's TV screen, piano keyboard, sofa, or bed vanished!).
+      2. Seller room leakage (brick wall, seller sofa, rug, soundbar).
+      3. Structural drift (wrong column/drawer/door/slat count, open cubbies instead of black drawers, repainted old stand).
+      4. Physical scale mismatch (narrow 100 cm single bed stretched into wide 200 cm king bed).
     Returns (is_faithful, failure_type, english_fix_instruction, target_box_1000).
-    Fails open (True, '', '', None) on API errors/missing key.
     """
-    settings = get_settings()
-    api_key = settings["GEMINI_API_KEY"]
-    if not api_key or api_key == "test-fake-key":
-        return True, "", "", None
-    model = settings["GEMINI_TEXT_MODEL"]
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
     try:
         room_b64 = base64.b64encode(_to_jpeg_bytes(room_jpeg, max_dim=512)).decode("ascii")
         item_b64 = base64.b64encode(_to_jpeg_bytes(item_jpeg, max_dim=512)).decode("ascii")
         staged_b64 = base64.b64encode(_to_jpeg_bytes(staged_bytes, max_dim=512)).decode("ascii")
-        dims_note = f" Declared/estimated physical size: {dims_en}." if dims_en else ""
+        dims_note = f" Physical size: {dims_en}." if dims_en else ""
         check_prompt = (
-            f"You are a harsh, ultra-strict interior-design QA inspector.\n"
-            f"- Image 1 is the USER'S ORIGINAL ROOM.\n"
-            f"- Image 2 is a secondhand LISTING PHOTO showing a {furniture_type_en} ({visual_spec_en}).{dims_note}\n"
-            f"- Image 3 is the AI-STAGED OUTPUT that must show ONLY the {furniture_type_en} from Image 2 placed inside the USER'S ROOM from Image 1.\n"
-            "Inspect ALL THREE checks strictly and return JSON only:\n"
-            '- "room_preserved": true ONLY if Image 3 is 100% the USER\'S room from Image 1 (same plain walls, windows/lack of windows, floor, TV/decor); '
-            "MUST be false if ANY seller wall texture (brick/sliding doors/windows), rug, sofa, or secondary furniture from Image 2 leaked into Image 3, "
-            "even if some of the user's floor or foreground objects were kept, OR if Image 3 accidentally erased major UNRELATED existing furniture from Image 1 "
-            f"(for example, deleting an existing sofa, bed, table, or TV that is NOT a {furniture_type_en}).\n"
-            '- "product_faithful": true ONLY if the placed furniture in Image 3 faithfully matches Image 2 in exact structure, '
-            "section/column/drawer/door/shelf/slat count, headboard/footboard/side-rail height, silhouette, and main colors; "
-            "MUST be false if it repainted an old piece from Image 1, changed low 2-3 slat rails into a tall 5-slat headboard, dropped or added drawers/columns, or altered the piece's height/profile.\n"
-            '- "scale_accurate": true ONLY if the placed piece in Image 3 matches the TRUE physical width and height proportions of Image 2 '
-            "(e.g., if Image 2 is a narrow 90-100 cm single/twin youth bed, Image 3 MUST show a narrow single bed with open floor around it — "
-            "MUST be false if Image 3 stretched it into a wide 160-200 cm double/king bed to fill the old bed's footprint, or stretched/shrunk any piece to ~2x wrong width or height!).\n"
-            '- "target_box_1000": [ymin, xmin, ymax, xmax] integers in 0..1000 bounding ONLY the target '
-            f"{furniture_type_en} inside Image 2 (tight around that single piece, excluding surrounding sofas/walls/rugs), or null if unsure.\n"
-            '- "fix_instruction": if ANY of the 3 checks is false, one crisp English sentence (max 210 chars) specifying the exact physical width/height/slat/compartment correction needed. Otherwise empty string.'
+            f"You are an ultra-strict interior-design QA auditor.\n"
+            f"- Image 1: USER'S ORIGINAL ROOM.\n"
+            f"- Image 2: SELLER'S LISTING PHOTO of a {furniture_type_en} ({visual_spec_en}).{dims_note}\n"
+            f"- Image 3: AI-STAGED OUTPUT.\n\n"
+            "STEP 1: Observe and inventory BEFORE giving verdicts. Fill every field strictly:\n"
+            '- "image1_room_objects": list the 3-5 largest non-target objects in Image 1 (especially any TV screen, sofa, bed, piano keyboard, dining table, or wall guitar).\n'
+            '- "missing_major_user_objects": list ONLY major items from image1_room_objects that VANISHED or were deleted/greyed-out in Image 3 '
+            "(specifically a TV screen, sofa, bed, piano keyboard, or main wall decor — ignore tiny side stools/small plants if a wider console naturally overlaps a corner). Empty list [] if all major items survived!\n"
+            '- "image2_structure_count": concise count of columns/sections, drawers, doors, open shelves, slats, and color layout of the target piece in Image 2.\n'
+            '- "image3_structure_count": concise count of columns/sections, drawers, doors, open shelves, slats, and color layout ACTUALLY VISIBLE on the placed piece in Image 3.\n'
+            '- "structure_exact_match": true ONLY if Image 3 clearly reproduces Image 2\'s column/section count, drawer/door vs open-shelf layout, rail/headboard height, color placement, and silhouette '
+            "(ignore hairline seams on a drawer face); MUST be false if columns are missing (e.g. 2 instead of 3), drawers became empty open shelves, slat height changed, or Image 1's old furniture was merely repainted!\n"
+            '- "seller_room_leaked": true if Image 3 copied the seller\'s wall texture (brick/sliding doors), rug, sofa, or large background items from Image 2 instead of keeping Image 1\'s room; else false.\n'
+            '- "scale_accurate": true ONLY if Image 3 matches the physical width & height proportions of Image 2 (MUST be false if a narrow 90-100 cm single bed was stretched to a wide 180-200 cm king bed, or any piece is ~2x wrong width/height).\n'
+            '- "target_box_1000": [ymin, xmin, ymax, xmax] integers in 0..1000 tightly bounding ONLY the target '
+            f"{furniture_type_en} inside Image 2, or null if unsure.\n"
+            '- "fix_instruction": if ANY check failed, one crisp English sentence (max 210 chars) naming the exact missing item or column/drawer/scale fix; else "".'
         )
-        payload = {
-            "contents": [
-                {
-                    "parts": [
-                        {"text": check_prompt},
-                        {"inline_data": {"mime_type": "image/jpeg", "data": room_b64}},
-                        {"inline_data": {"mime_type": "image/jpeg", "data": item_b64}},
-                        {"inline_data": {"mime_type": "image/jpeg", "data": staged_b64}},
-                    ]
-                }
+        parsed = _call_gemini_json_with_retry(
+            parts=[
+                {"text": check_prompt},
+                {"inline_data": {"mime_type": "image/jpeg", "data": room_b64}},
+                {"inline_data": {"mime_type": "image/jpeg", "data": item_b64}},
+                {"inline_data": {"mime_type": "image/jpeg", "data": staged_b64}},
             ],
-            "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
-        }
-        resp = requests.post(url, json=payload, timeout=15)
-        if resp.status_code != 200:
+            timeout=18,
+            max_attempts=3,
+        )
+        if not parsed:
             return True, "", "", None
-        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-        if text.startswith("```"):
-            text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
-        parsed = json.loads(text)
-        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
-            parsed = parsed[0]
-        if not isinstance(parsed, dict):
-            return True, "", "", None
-        room_ok = bool(parsed.get("room_preserved", True))
-        prod_ok = bool(parsed.get("product_faithful", True))
+        missing_raw = parsed.get("missing_major_user_objects")
+        missing_items = [str(x).strip() for x in missing_raw if str(x).strip()] if isinstance(missing_raw, list) else []
+        seller_leaked = bool(parsed.get("seller_room_leaked", False))
+        # Backward-compat support if any mock returns legacy room_preserved / product_faithful keys
+        room_ok = bool(parsed.get("room_preserved", True)) and (not seller_leaked)
+        struct_ok = bool(parsed.get("structure_exact_match", parsed.get("product_faithful", True)))
         scale_ok = bool(parsed.get("scale_accurate", True))
         box = parsed.get("target_box_1000")
         box_clean = [int(v) for v in box] if isinstance(box, list) and len(box) == 4 else None
         fix_note = str(parsed.get("fix_instruction") or "").strip()[:220]
-        if not room_ok:
+        if seller_leaked or not room_ok:
             return False, "room_swapped", fix_note, box_clean
-        if not prod_ok or not scale_ok:
+        if missing_items:
+            miss_txt = ", ".join(missing_items[:4])
+            merged_fix = fix_note or f"Keep these user room objects 100% intact and visible: {miss_txt}."
+            return False, "missing_user_object", merged_fix[:220], box_clean
+        if not struct_ok or not scale_ok:
             return False, "product_drift", fix_note, box_clean
         return True, "", "", box_clean
     except Exception:
@@ -994,17 +1072,80 @@ def _run_process3_uncached_locked(
     provider_used = ""
     retries_used = 0
     errors: list[str] = []
+    primary_calls_made = 0
+    fallback_calls_made = 0
 
-    # Pre-staging 0-Neuron isolation crop for wide/combo listing photos (e.g. "ספה ושולחן")
-    item_jpeg, pre_cropped = _isolate_target_furniture_crop(
+    # Pre-staging 0-Neuron scene analysis: detects existing replaceable piece, TV/keyboard to protect, and wide combo crop
+    scene_info = _analyze_scene_before_staging(
+        room_jpeg=room_jpeg,
         item_jpeg=item_jpeg,
-        furniture_type_en=ftype_en,
+        base_ftype_en=base_ftype_en,
         visual_spec_en=visual_spec_en,
     )
+    pre_cropped = False
+    if scene_info["needs_crop"] and scene_info["target_box_1000"]:
+        cropped_item = _crop_item_by_box(item_jpeg, scene_info["target_box_1000"])
+        if cropped_item != item_jpeg:
+            item_jpeg = cropped_item
+            pre_cropped = True
+
+    preserve_en = scene_info["preserve_items_en"]
+    tv_on_old = scene_info["tv_on_old_furniture"]
+    if preserve_en:
+        prompt += (
+            f"\nMANDATORY ROOM OBJECTS IN image 0 TO KEEP 100% INTACT & VISIBLE: {preserve_en}. "
+            "NEVER erase, hide, or grey out any of these user items."
+        )
+    if tv_on_old:
+        prompt += (
+            f" CRITICAL TV RULE: Keep the user's exact black flat-screen TV from image 0 resting cleanly ON TOP OF / DIRECTLY ABOVE the new {ftype_en} "
+            "(dark reflective screen intact, NEVER delete the TV and NEVER copy any soundbar or speakers from image 1!)."
+        )
+
+    # Build targeted erase prompt that puts TV & surrounding object preservation RIGHT AT THE BEGINNING
+    if tv_on_old:
+        targeted_erase_prompt = (
+            f"CRITICAL PRESERVATION RULE: KEEP the user's large black flat-screen television 100% intact in its exact position on the wall "
+            f"(floating cleanly in place — DO NOT erase or grey out the TV!) AND keep these surrounding items 100% untouched: {preserve_en or 'all surrounding furniture and wall decor'}. "
+            f"Remove and erase ONLY the old {base_ftype_en} cabinet/stand BELOW the TV (its entire body, shelves, cubbies, drawers, doors, and legs), "
+            "revealing clean continuous bare wall and floor underneath the TV. Photorealistic interior photo, no text."
+        )
+    elif preserve_en:
+        targeted_erase_prompt = (
+            f"CRITICAL: KEEP these surrounding room items 100% untouched: {preserve_en}. "
+            + safe_erase_prompt
+        )
+    else:
+        targeted_erase_prompt = safe_erase_prompt
 
     # STEP 2: PRIMARY PROVIDER (Cloudflare Workers AI FLUX.2 Klein 4B - 100% Free, 10,000 Neurons/day)
-    # 3 attempts with Exponential Backoff (2s -> 5s) on transient errors
+    # Proactive Erase-Then-Insert when replacing an existing floor-standing piece (eliminates Pass-1 repainting & saves 33% Neurons!)
     cf_ready = bool(settings["CLOUDFLARE_ACCOUNT_ID"] and settings["CLOUDFLARE_API_TOKEN"])
+    primary_cost_est = max(1, int(settings["NEURONS_PER_PRIMARY_IMAGE"]))
+    proactive_erased_room: Optional[bytes] = None
+    proactive_erase_used = False
+    non_proactive_cats = {"שטיח", "מראה", "תמונה / ציור לקיר", "מנורה / גוף תאורה", "טלוויזיה"}
+
+    if (
+        cf_ready
+        and scene_info["existing_same_type"]
+        and item["furniture_type"] not in non_proactive_cats
+        and quota_before["neurons_remaining"] >= primary_cost_est * 2
+    ):
+        er_bytes, _, _ = _call_cloudflare_flux_single_input(
+            account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
+            api_token=settings["CLOUDFLARE_API_TOKEN"],
+            model=settings["CLOUDFLARE_IMAGE_MODEL"],
+            prompt=targeted_erase_prompt,
+            room_jpeg=room_jpeg,
+        )
+        primary_calls_made += 1
+        if er_bytes and validate_generated_image_bytes(er_bytes)[0]:
+            proactive_erased_room = er_bytes
+            proactive_erase_used = True
+
+    stage_input_room = proactive_erased_room if proactive_erased_room is not None else room_jpeg
+
     if cf_ready:
         for attempt in range(3):
             img_bytes, status_code, err = _call_cloudflare_flux_once(
@@ -1012,12 +1153,13 @@ def _run_process3_uncached_locked(
                 api_token=settings["CLOUDFLARE_API_TOKEN"],
                 model=settings["CLOUDFLARE_IMAGE_MODEL"],
                 prompt=prompt,
-                room_jpeg=room_jpeg,
+                room_jpeg=stage_input_room,
                 item_jpeg=item_jpeg,
             )
             if img_bytes is not None:
                 generated_bytes = img_bytes
                 provider_used = "cloudflare_flux2"
+                primary_calls_made += 1
                 break
             errors.append(f"cf_primary_try{attempt + 1}:{err}")
             if status_code in TRANSIENT_HTTP_CODES and attempt < 2:
@@ -1048,6 +1190,7 @@ def _run_process3_uncached_locked(
                 if fb_bytes is not None:
                     generated_bytes = fb_bytes
                     provider_used = "cloudflare_flux2_fallback"
+                    fallback_calls_made += 1
                 else:
                     errors.append(f"cf_fallback:{fb_err}")
 
@@ -1137,16 +1280,18 @@ def _run_process3_uncached_locked(
             "quota": get_quota_status(db_path=db_path),
         }
 
-    # STEP 4B: ZERO-NEURON 3-IMAGE GEMINI FIDELITY & ROOM-PRESERVATION GATE + TARGETED RETRY
-    # Catches BOTH: (a) room-swapping / copying seller's sofa or walls -> auto-crops target item & re-stages in user's room;
-    #               (b) old-furniture repainting -> erases old furniture first & re-inserts exact item structure.
-    fidelity_retry_mode = ""
-    primary_cost_est = max(1, int(settings["NEURONS_PER_PRIMARY_IMAGE"]))
-    if (
-        cf_ready
-        and provider_used == "cloudflare_flux2"
-        and quota_before["neurons_remaining"] >= primary_cost_est * 2
-    ):
+    # STEP 4B: ZERO-NEURON INVENTORY-FIRST 3-IMAGE GEMINI QA GATE + SELF-HEALING RETRY
+    # Catches: (a) vanished user room objects (TV/keyboard/sofa) -> restores from ORIGINAL room_jpeg;
+    #          (b) seller room leakage -> auto-crops target item & retries on ORIGINAL room_jpeg;
+    #          (c) structural/scale drift -> erase-then-insert on 4b (or escalates to 9b if proactive erase already ran).
+    fidelity_flags: list[str] = []
+    if proactive_erase_used:
+        fidelity_flags.append("proactive_erase_insert=true")
+
+    neurons_spent_so_far = primary_calls_made * primary_cost_est + fallback_calls_made * fallback_cost
+    neurons_left_now = max(0, quota_before["neurons_remaining"] - neurons_spent_so_far)
+
+    if cf_ready and provider_used == "cloudflare_flux2" and neurons_left_now >= primary_cost_est:
         is_faithful, failure_type, fix_note, target_box = _verify_staging_fidelity_with_gemini(
             room_jpeg=room_jpeg,
             item_jpeg=item_jpeg,
@@ -1157,8 +1302,14 @@ def _run_process3_uncached_locked(
         )
         if not is_faithful:
             retry_item_jpeg = _crop_item_by_box(item_jpeg, target_box) if target_box else item_jpeg
+            fb_model = settings["CLOUDFLARE_FALLBACK_MODEL"]
+            can_escalate_9b = bool(
+                fb_model
+                and fb_model != settings["CLOUDFLARE_IMAGE_MODEL"]
+                and neurons_left_now >= max(2500, fallback_cost)
+            )
+
             if failure_type == "room_swapped":
-                # Seller's room/sofa/rug leaked into output -> crop ONLY the target piece and edit user's room in place!
                 retry_prompt = (
                     prompt
                     + "\nCRITICAL ROOM-PRESERVATION CORRECTION: Keep image 0's exact room, walls, floor tiles, TV, and existing decor 100% UNCHANGED. "
@@ -1173,24 +1324,84 @@ def _run_process3_uncached_locked(
                     room_jpeg=room_jpeg,
                     item_jpeg=retry_item_jpeg,
                 )
+                primary_calls_made += 1
                 if retry_bytes and validate_generated_image_bytes(retry_bytes)[0]:
                     generated_bytes = retry_bytes
                     retries_used += 1
-                    fidelity_retry_mode = "fidelity_crop_retry=true"
-            elif quota_before["neurons_remaining"] >= primary_cost_est * 3:
-                # Old furniture repainted or stretched to old footprint -> use category-safe erase prompt (never erases TV stand/table/sofa under rug/art)!
+                    fidelity_flags.append("fidelity_crop_retry=true")
+
+            elif failure_type == "missing_user_object":
+                # Major user item (e.g. TV screen or keyboard) vanished during erase -> retry from ORIGINAL room_jpeg!
+                use_model = fb_model if (proactive_erase_used and can_escalate_9b) else settings["CLOUDFLARE_IMAGE_MODEL"]
+                restore_prompt = (
+                    prompt
+                    + f"\nCRITICAL RESTORATION RULE: {fix_note or 'KEEP the user TV, keyboard, guitar, and surrounding decor from image 0 100% intact and visible!'} "
+                    f"Replace ONLY the old {base_ftype_en} with the exact 3D structure from image 1 — NEVER erase the TV or copy seller clutter/soundbar from image 1."
+                )
+                retry_bytes, _, _ = _call_cloudflare_flux_once(
+                    account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
+                    api_token=settings["CLOUDFLARE_API_TOKEN"],
+                    model=use_model,
+                    prompt=restore_prompt,
+                    room_jpeg=room_jpeg,
+                    item_jpeg=retry_item_jpeg,
+                )
+                if use_model == fb_model:
+                    fallback_calls_made += 1
+                else:
+                    primary_calls_made += 1
+                if retry_bytes and validate_generated_image_bytes(retry_bytes)[0]:
+                    generated_bytes = retry_bytes
+                    retries_used += 1
+                    if use_model == fb_model:
+                        provider_used = "cloudflare_flux2_9b_escalated"
+                        fidelity_flags.append("fidelity_restore_9b=true")
+                    else:
+                        fidelity_flags.append("fidelity_restore_retry=true")
+
+            elif proactive_erase_used:
+                # Proactive erase-insert on 4b STILL failed structure/scale -> escalate once to 9b (if reserve >= 2500) else 4b retry
+                use_model = fb_model if can_escalate_9b else settings["CLOUDFLARE_IMAGE_MODEL"]
+                esc_prompt = (
+                    prompt
+                    + f"\nCRITICAL FINAL STRUCTURE & SCALE CORRECTION: {fix_note or 'Match the exact section/column/drawer/door count and width of image 1 without altering it.'}"
+                )
+                esc_bytes, _, _ = _call_cloudflare_flux_once(
+                    account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
+                    api_token=settings["CLOUDFLARE_API_TOKEN"],
+                    model=use_model,
+                    prompt=esc_prompt,
+                    room_jpeg=proactive_erased_room or room_jpeg,
+                    item_jpeg=retry_item_jpeg,
+                )
+                if use_model == fb_model:
+                    fallback_calls_made += 1
+                else:
+                    primary_calls_made += 1
+                if esc_bytes and validate_generated_image_bytes(esc_bytes)[0]:
+                    generated_bytes = esc_bytes
+                    retries_used += 1
+                    if use_model == fb_model:
+                        provider_used = "cloudflare_flux2_9b_escalated"
+                        fidelity_flags.append("fidelity_9b_escalated=true")
+                    else:
+                        fidelity_flags.append("fidelity_retry=true")
+
+            elif neurons_left_now >= primary_cost_est * 2:
+                # Did not proactively erase -> run TV-safe erase-then-insert on 4b!
                 cleaned_room_bytes, _, _ = _call_cloudflare_flux_single_input(
                     account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
                     api_token=settings["CLOUDFLARE_API_TOKEN"],
                     model=settings["CLOUDFLARE_IMAGE_MODEL"],
-                    prompt=safe_erase_prompt,
+                    prompt=targeted_erase_prompt,
                     room_jpeg=room_jpeg,
                 )
+                primary_calls_made += 1
                 retry_room = cleaned_room_bytes if (cleaned_room_bytes and validate_generated_image_bytes(cleaned_room_bytes)[0]) else room_jpeg
                 retry_prompt = (
                     prompt
                     + f"\nCRITICAL FIDELITY CORRECTION: {fix_note or 'Match the exact section/drawer/door count and full width of image 1 without reusing any old furniture shape.'} "
-                    "Transfer ONLY the bare furniture piece from image 1 — NEVER copy toys, speakers, rugs, sofas, or clutter from image 1."
+                    "Transfer ONLY the bare furniture piece from image 1 — NEVER copy toys, speakers, soundbars, rugs, sofas, or clutter from image 1."
                 )
                 retry_bytes, _, _ = _call_cloudflare_flux_once(
                     account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
@@ -1200,19 +1411,15 @@ def _run_process3_uncached_locked(
                     room_jpeg=retry_room,
                     item_jpeg=retry_item_jpeg,
                 )
+                primary_calls_made += 1
                 if retry_bytes and validate_generated_image_bytes(retry_bytes)[0]:
                     generated_bytes = retry_bytes
                     retries_used += 1
-                    fidelity_retry_mode = "fidelity_erase_retry=true"
-                    # Stage 2 Escalation (rare ~1 in 10): if a 2nd zero-Neuron Gemini QA check STILL flags scale/structure failure
-                    # AND we have a generous daily Neuron reserve (>= 2,500), escalate once to flux-2-klein-9b on the clean erased room!
-                    fb_model = settings["CLOUDFLARE_FALLBACK_MODEL"]
-                    if (
-                        fb_model
-                        and fb_model != settings["CLOUDFLARE_IMAGE_MODEL"]
-                        and quota_before["neurons_remaining"] >= max(2500, fallback_cost + primary_cost_est * 3)
-                    ):
-                        ok2, _, fix2, _ = _verify_staging_fidelity_with_gemini(
+                    fidelity_flags.append("fidelity_erase_retry=true")
+                    # Stage 2 Escalation if 2nd QA STILL fails & reserve >= 2500 Neurons
+                    neurons_left_2 = max(0, quota_before["neurons_remaining"] - (primary_calls_made * primary_cost_est + fallback_calls_made * fallback_cost))
+                    if fb_model and fb_model != settings["CLOUDFLARE_IMAGE_MODEL"] and neurons_left_2 >= max(2500, fallback_cost):
+                        ok2, fail2, fix2, _ = _verify_staging_fidelity_with_gemini(
                             room_jpeg=room_jpeg,
                             item_jpeg=item_jpeg,
                             staged_bytes=generated_bytes,
@@ -1221,6 +1428,7 @@ def _run_process3_uncached_locked(
                             dims_en=dims_en,
                         )
                         if not ok2:
+                            esc_room = room_jpeg if fail2 in ("missing_user_object", "room_swapped") else retry_room
                             esc_prompt = (
                                 prompt
                                 + f"\nCRITICAL FINAL SCALE & STRUCTURE CORRECTION: {fix2 or fix_note or 'Match exact physical width, height, and structure of image 1 strictly without stretching.'}"
@@ -1230,14 +1438,15 @@ def _run_process3_uncached_locked(
                                 api_token=settings["CLOUDFLARE_API_TOKEN"],
                                 model=fb_model,
                                 prompt=esc_prompt,
-                                room_jpeg=retry_room,
+                                room_jpeg=esc_room,
                                 item_jpeg=retry_item_jpeg,
                             )
+                            fallback_calls_made += 1
                             if esc_bytes and validate_generated_image_bytes(esc_bytes)[0]:
                                 generated_bytes = esc_bytes
                                 retries_used += 1
                                 provider_used = "cloudflare_flux2_9b_escalated"
-                                fidelity_retry_mode = "fidelity_erase_retry=true, fidelity_9b_escalated=true"
+                                fidelity_flags.append("fidelity_9b_escalated=true")
 
     # Normalize & save atomically to deterministic cache path (prevents partial/corrupt files under concurrency)
     tmp_path = out_dir / f".tmp_{uuid.uuid4().hex[:8]}_{cache_filename}"
@@ -1272,8 +1481,9 @@ def _run_process3_uncached_locked(
         duration_ms=duration_ms,
         details=(
             f"item_id={item_id}, file={cache_filename}"
+            + f", p_calls={primary_calls_made}, fb_calls={fallback_calls_made}"
             + (", pre_cropped=true" if pre_cropped else "")
-            + (f", {fidelity_retry_mode}" if fidelity_retry_mode else "")
+            + ((", " + ", ".join(fidelity_flags)) if fidelity_flags else "")
         ),
         db_path=db_path,
     )

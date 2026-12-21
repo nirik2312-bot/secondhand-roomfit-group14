@@ -1429,6 +1429,78 @@ def test_process3_9b_escalation_and_neuron_accounting(isolated_env, monkeypatch)
     assert res["quota"]["fallback_used"] == 1
 
 
+def test_process3_proactive_tv_safe_erase_and_missing_tv_restore(isolated_env, monkeypatch):
+    """Proactively erases existing TV stand (with TV-protection prompt) in 2 calls, and restores from original room if TV vanishes."""
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "acc-test")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "tok-test")
+    sid = _seed_search(isolated_env["uploads"], isolated_env["db"])
+    prod_file = isolated_env["uploads"] / "prod_tvs.png"
+    prod_file.write_bytes(_make_sample_image((25, 25, 25), (240, 240, 240), size=(640, 480)))
+    with db.get_conn(isolated_env["db"]) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO catalog_items (
+                search_id, source_site, title, city, listing_url, url_hash,
+                image_url, description, visual_spec_en, dimensions_text, item_condition, size_class,
+                distance_km, estimated_delivery_ils, total_cost_ils, fit_score, created_at
+            ) VALUES (?, 'למסירה', 'שידה גדולה מתחת לטלויזיה', 'באר שבע',
+                      'https://lemesira.co.il/listings/tvs-1', 'htvs1',
+                      '/media/uploads/prod_tvs.png', 'שידה רחבה',
+                      '3-column white-and-black TV console with 2 stacked black drawers on each side',
+                      'רוחב ~240 · עומק ~45 · גובה ~50 ס"מ (הערכה חזותית)', 'כמו חדש', 'גדול', 0.0, 250, 250, 90, ?)
+            """,
+            (sid, db.utc_now_iso()),
+        )
+        item_id = int(cur.lastrowid)
+
+    erased_png = _make_sample_image((190, 180, 170), (210, 200, 190), size=(512, 384))
+    bad_no_tv_png = _make_sample_image((50, 50, 50), (150, 150, 150), size=(512, 384))
+    restored_tv_png = _make_sample_image((80, 140, 200), (230, 210, 180), size=(512, 384))
+    erase_prompts: list[str] = []
+    two_img_rooms: list[bytes] = []
+
+    def fake_erase(**kw):
+        erase_prompts.append(kw["prompt"])
+        return erased_png, 200, "OK"
+
+    def fake_two(**kw):
+        two_img_rooms.append(kw["room_jpeg"])
+        return (bad_no_tv_png if len(two_img_rooms) == 1 else restored_tv_png), 200, "OK"
+
+    with (
+        patch.object(
+            process3_stager,
+            "_analyze_scene_before_staging",
+            return_value={
+                "existing_same_type": True,
+                "tv_on_old_furniture": True,
+                "preserve_items_en": "large black flat-screen TV, black piano keyboard",
+                "needs_crop": False,
+                "target_box_1000": None,
+            },
+        ),
+        patch.object(process3_stager, "_call_cloudflare_flux_single_input", side_effect=fake_erase),
+        patch.object(process3_stager, "_call_cloudflare_flux_once", side_effect=fake_two),
+        patch.object(
+            process3_stager,
+            "_verify_staging_fidelity_with_gemini",
+            return_value=(False, "missing_user_object", "Restore missing large black TV and piano keyboard", None),
+        ),
+    ):
+        res = process3_stager.run_process3_stage_item(
+            item_id, db_path=isolated_env["db"], staged_dir=isolated_env["staged"]
+        )
+
+    assert res["ok"] is True
+    assert len(erase_prompts) == 1
+    assert "KEEP the user's large black flat-screen television" in erase_prompts[0]
+    assert two_img_rooms[0] == erased_png  # Proactive pass used erased room
+    assert two_img_rooms[1] != erased_png  # Restoration pass reverted to ORIGINAL room where TV exists!
+    assert res["quota"]["primary_used"] == 2
+    assert res["quota"]["fallback_used"] == 1
+
+
+
 
 
 
