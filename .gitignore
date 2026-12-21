@@ -5,7 +5,10 @@ __pycache__/
 data/furniture_hub.db*
 data/uploads/*
 data/staged/*
+!data/README.md
 !data/uploads/.gitkeep
+!data/uploads/README.md
 !data/staged/.gitkeep
+!data/staged/README.md
 .DS_Store
 Thumbs.db
