@@ -399,12 +399,14 @@ def _verify_staging_fidelity_with_gemini(
     staged_bytes: bytes,
     furniture_type_en: str,
     visual_spec_en: str,
+    dims_en: str = "",
 ) -> tuple[bool, str, str, Optional[list[int]]]:
     """
     Zero-Neuron 3-Image Post-Staging QA Gate using free Gemini 3.1 Flash-Lite Vision.
-    Verifies BOTH:
+    Verifies THREE invariants:
       1. Room preservation (staged image is unmistakably the user's real room, NOT the seller's room/sofa/rug).
-      2. Product structural fidelity (exact compartments, drawers, doors, shape, colors — not repainted old stand).
+      2. Product structural fidelity (exact compartments, drawers, doors, slat count, headboard/rail height, colors).
+      3. Physical scale accuracy (NEVER stretches a narrow single bed/small piece into a wide king bed/large piece).
     Returns (is_faithful, failure_type, english_fix_instruction, target_box_1000).
     Fails open (True, '', '', None) on API errors/missing key.
     """
@@ -418,21 +420,25 @@ def _verify_staging_fidelity_with_gemini(
         room_b64 = base64.b64encode(_to_jpeg_bytes(room_jpeg, max_dim=512)).decode("ascii")
         item_b64 = base64.b64encode(_to_jpeg_bytes(item_jpeg, max_dim=512)).decode("ascii")
         staged_b64 = base64.b64encode(_to_jpeg_bytes(staged_bytes, max_dim=512)).decode("ascii")
+        dims_note = f" Declared/estimated physical size: {dims_en}." if dims_en else ""
         check_prompt = (
-            f"You are a strict interior-design QA inspector.\n"
+            f"You are a harsh, ultra-strict interior-design QA inspector.\n"
             f"- Image 1 is the USER'S ORIGINAL ROOM.\n"
-            f"- Image 2 is a secondhand LISTING PHOTO showing a {furniture_type_en} ({visual_spec_en}).\n"
+            f"- Image 2 is a secondhand LISTING PHOTO showing a {furniture_type_en} ({visual_spec_en}).{dims_note}\n"
             f"- Image 3 is the AI-STAGED OUTPUT that must show ONLY the {furniture_type_en} from Image 2 placed inside the USER'S ROOM from Image 1.\n"
-            "Inspect BOTH checks strictly and return JSON only:\n"
+            "Inspect ALL THREE checks strictly and return JSON only:\n"
             '- "room_preserved": true ONLY if Image 3 is 100% the USER\'S room from Image 1 (same plain walls, windows/lack of windows, floor, TV/decor); '
             "MUST be false if ANY seller wall texture (brick/sliding doors/windows), rug, sofa, or secondary furniture from Image 2 leaked into Image 3, "
             "even if some of the user's floor or foreground objects were kept.\n"
-            '- "product_faithful": true if the placed furniture in Image 3 clearly matches the target furniture in Image 2 in structure, '
-            "section/column/drawer/door/shelf count, silhouette, width proportions, and main colors; false if it merely repainted an old stand from Image 1 "
-            "with wrong compartments/sections, dropped columns/drawers, or looks like a different piece.\n"
+            '- "product_faithful": true ONLY if the placed furniture in Image 3 faithfully matches Image 2 in exact structure, '
+            "section/column/drawer/door/shelf/slat count, headboard/footboard/side-rail height, silhouette, and main colors; "
+            "MUST be false if it repainted an old piece from Image 1, changed low 2-3 slat rails into a tall 5-slat headboard, dropped or added drawers/columns, or altered the piece's height/profile.\n"
+            '- "scale_accurate": true ONLY if the placed piece in Image 3 matches the TRUE physical width and height proportions of Image 2 '
+            "(e.g., if Image 2 is a narrow 90-100 cm single/twin youth bed, Image 3 MUST show a narrow single bed with open floor around it — "
+            "MUST be false if Image 3 stretched it into a wide 160-200 cm double/king bed to fill the old bed's footprint, or stretched/shrunk any piece to ~2x wrong width or height!).\n"
             '- "target_box_1000": [ymin, xmin, ymax, xmax] integers in 0..1000 bounding ONLY the target '
             f"{furniture_type_en} inside Image 2 (tight around that single piece, excluding surrounding sofas/walls/rugs), or null if unsure.\n"
-            '- "fix_instruction": if either check is false, one crisp English sentence (max 180 chars) describing the exact fix needed. Otherwise empty string.'
+            '- "fix_instruction": if ANY of the 3 checks is false, one crisp English sentence (max 210 chars) specifying the exact physical width/height/slat/compartment correction needed. Otherwise empty string.'
         )
         payload = {
             "contents": [
@@ -460,12 +466,13 @@ def _verify_staging_fidelity_with_gemini(
             return True, "", "", None
         room_ok = bool(parsed.get("room_preserved", True))
         prod_ok = bool(parsed.get("product_faithful", True))
+        scale_ok = bool(parsed.get("scale_accurate", True))
         box = parsed.get("target_box_1000")
         box_clean = [int(v) for v in box] if isinstance(box, list) and len(box) == 4 else None
-        fix_note = str(parsed.get("fix_instruction") or "").strip()[:200]
+        fix_note = str(parsed.get("fix_instruction") or "").strip()[:220]
         if not room_ok:
             return False, "room_swapped", fix_note, box_clean
-        if not prod_ok:
+        if not prod_ok or not scale_ok:
             return False, "product_drift", fix_note, box_clean
         return True, "", "", box_clean
     except Exception:
@@ -1006,6 +1013,7 @@ def _run_process3_uncached_locked(
             staged_bytes=generated_bytes,
             furniture_type_en=ftype_en,
             visual_spec_en=visual_spec_en,
+            dims_en=dims_en,
         )
         if not is_faithful:
             retry_item_jpeg = _crop_item_by_box(item_jpeg, target_box) if target_box else item_jpeg
@@ -1030,12 +1038,12 @@ def _run_process3_uncached_locked(
                     retries_used += 1
                     fidelity_retry_mode = "fidelity_crop_retry=true"
             elif quota_before["neurons_remaining"] >= primary_cost_est * 3:
-                # Old furniture repainted -> cleanly erase old furniture from image 0 first, then insert exact structure!
+                # Old furniture repainted or stretched to old footprint -> cleanly erase entire old piece (incl. headboard/bedding/cushions) first!
                 erase_prompt = (
-                    f"In image 0, if an existing {ftype_en} is present, completely remove and erase it (its entire body, shelves, drawers, doors, "
-                    "and legs), revealing clean continuous wall and floor behind it. If no existing "
-                    f"{ftype_en} is present in image 0, leave image 0 completely unchanged. Keep the rest of the room, walls, floor, "
-                    "lighting, wall art, surrounding furniture, and any TV cleanly intact. Photorealistic interior photo, no text."
+                    f"In image 0, if an existing {ftype_en} is present, completely remove and erase it (its entire frame, headboard, footboard, "
+                    "mattress, bedding, pillows, cushions, shelves, drawers, doors, and legs), revealing completely empty bare wall and clean continuous "
+                    f"floor/rug behind it. If no existing {ftype_en} is present in image 0, leave image 0 completely unchanged. Keep the rest of the room, "
+                    "walls, floor, lighting, wall art, surrounding furniture, and any TV cleanly intact. Photorealistic interior photo, no text."
                 )
                 cleaned_room_bytes, _, _ = _call_cloudflare_flux_single_input(
                     account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
