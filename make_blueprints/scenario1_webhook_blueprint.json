@@ -1,0 +1,486 @@
+{
+    "name": "חלק ב - תרחיש 1: סריקה מיידית לבקשה מהאתר (Webhook)",
+    "flow": [
+        {
+            "id": 1,
+            "module": "gateway:CustomWebHook",
+            "version": 1,
+            "parameters": {
+                "hook": 4338965
+            },
+            "metadata": {
+                "designer": {
+                    "x": 0,
+                    "y": 150,
+                    "name": "בקשת חיפוש חדשה מהאתר"
+                }
+            }
+        },
+        {
+            "id": 2,
+            "module": "http:MakeRequest",
+            "version": 4,
+            "parameters": {
+                "tlsType": "",
+                "authenticationType": "noAuth"
+            },
+            "mapper": {
+                "url": "{{ifempty(1.inspiration_image_url; \"https://secondhand-roomfit-group14.onrender.com/\")}}",
+                "method": "get",
+                "timeout": "120",
+                "shareCookies": false,
+                "parseResponse": false,
+                "allowRedirects": true,
+                "stopOnHttpError": true,
+                "requestCompressedContent": true
+            },
+            "metadata": {
+                "designer": {
+                    "x": 300,
+                    "y": 150,
+                    "name": "הורדת תמונת ההשראה (אם יש)"
+                }
+            }
+        },
+        {
+            "id": 51,
+            "module": "util:ComposeTransformer",
+            "version": 1,
+            "parameters": {},
+            "mapper": {
+                "value": "{\"inline_data\":{\"mime_type\":\"image/jpeg\",\"data\":\"{{base64(2.data)}}\"}},"
+            },
+            "metadata": {
+                "designer": {
+                    "x": 600,
+                    "y": 150,
+                    "name": "חלק התמונה לבקשת Gemini"
+                }
+            }
+        },
+        {
+            "id": 4,
+            "module": "http:MakeRequest",
+            "version": 4,
+            "parameters": {
+                "tlsType": "",
+                "authenticationType": "noAuth"
+            },
+            "mapper": {
+                "url": "https://www.agora.co.il/toGet.asp?dealType=1&iseek={{1.furniture_type}}",
+                "method": "get",
+                "timeout": "40",
+                "shareCookies": false,
+                "parseResponse": false,
+                "allowRedirects": true,
+                "stopOnHttpError": true,
+                "requestCompressedContent": true
+            },
+            "metadata": {
+                "designer": {
+                    "x": 900,
+                    "y": 150
+                }
+            }
+        },
+        {
+            "id": 15,
+            "module": "http:MakeRequest",
+            "version": 4,
+            "parameters": {
+                "tlsType": "",
+                "authenticationType": "noAuth"
+            },
+            "mapper": {
+                "url": "https://lemesira.co.il/search?q={{1.furniture_type}}&category=furniture-home",
+                "method": "get",
+                "timeout": "40",
+                "shareCookies": false,
+                "parseResponse": false,
+                "allowRedirects": true,
+                "stopOnHttpError": true,
+                "requestCompressedContent": true
+            },
+            "metadata": {
+                "designer": {
+                    "x": 1200,
+                    "y": 150
+                }
+            }
+        },
+        {
+            "id": 14,
+            "module": "json:TransformToJSON",
+            "version": 1,
+            "parameters": {
+                "space": ""
+            },
+            "mapper": {
+                "object": "{{15.data}}"
+            },
+            "metadata": {
+                "designer": {
+                    "x": 1500,
+                    "y": 150
+                }
+            }
+        },
+        {
+            "id": 9,
+            "module": "regexp:HTMLToText",
+            "version": 1,
+            "parameters": {},
+            "mapper": {
+                "html": "{{4.data}}",
+                "newline": "lf",
+                "uppercaseHeadings": true
+            },
+            "metadata": {
+                "designer": {
+                    "x": 1800,
+                    "y": 150
+                }
+            }
+        },
+        {
+            "id": 7,
+            "module": "json:TransformToJSON",
+            "version": 1,
+            "parameters": {
+                "space": ""
+            },
+            "mapper": {
+                "object": "{{substring(9.text; 0; 12000)}}"
+            },
+            "metadata": {
+                "designer": {
+                    "x": 2100,
+                    "y": 150
+                }
+            }
+        },
+        {
+            "id": 5,
+            "module": "http:MakeRequest",
+            "version": 4,
+            "parameters": {
+                "tlsType": "",
+                "authenticationType": "noAuth"
+            },
+            "mapper": {
+                "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+                "method": "post",
+                "headers": [
+                    {
+                        "name": "x-goog-api-key",
+                        "value": "REDACTED"
+                    }
+                ],
+                "timeout": "180",
+                "contentType": "json",
+                "inputMethod": "jsonString",
+                "shareCookies": false,
+                "parseResponse": true,
+                "allowRedirects": true,
+                "stopOnHttpError": true,
+                "jsonStringBodyContent": "{\"contents\":[{\"parts\":[{\"text\":\"המשתמש מחפש רהיט מסוג: {{escapeJSON(1.furniture_type)}} באזור/עיר: {{escapeJSON(1.city)}}. לפניך תוכן מדפי החיפוש של אגורה ושל למסירה (ואם המשתמש העלה תמונת השראה, היא מצורפת). משימתך: 1. עבור על רשימת המודעות בתוכן. כל מודעה מופיעה כשם המודעה ואחריו הקישור שלה בסוגריים מרובעים, ואחריה שם היישוב. 2. בחר מודעות שהרהיט בהן הוא מהסוג המבוקש או סוג קרוב לו (כולל הטיות ומילים נרדפות, למשל עבור 'שידה / קומודה' גם 'שידת קומודה', 'שידת מגירות', 'שידה'). אל תבחר רהיט מסוג אחר לגמרי. 3. אם צורפה תמונה, דרג את ההתאמה לפי הדמיון לתמונה (סגנון, חומר, צבע). אם לא צורפה תמונה, דרג לפי מידת ההתאמה של שם המודעה לסוג הרהיט. 4. תן עדיפות למודעות בעיר {{escapeJSON(1.city)}} ובסביבתה, ואם אין מספיק השלם ממקומות אחרים. 5. החזר עד 4 מודעות. אם יש בתוכן לפחות מודעה אחת מהסוג המבוקש, חובה להחזיר אותה. החזר items ריק רק אם אין אף מודעה מהסוג הזה. 6. בשדה link העתק את הקישור שבסוגריים המרובעים שאחרי שם המודעה, בדיוק כפי שהוא, בלי להוסיף דומיין; בשדה site כתוב agora או lemesira לפי האתר שממנו המודעה; בשדה match כתוב גבוהה, בינונית או נמוכה; בשדה city כתוב את היישוב שמופיע אחרי המודעה. תוכן אגורה: \"},{{if(1.inspiration_image_url; 51.value; emptystring)}}{\"text\":\"{{escapeJSON(substring(7.json; indexOf(7.json; \"objectsTable\"); 25000))}}\"},{\"text\":\" --- תוכן למסירה: \"},{\"text\":\"{{escapeJSON(substring(14.json; 0; 25000))}}\"}]}],\"generationConfig\":{\"maxOutputTokens\":4096,\"responseMimeType\":\"application/json\",\"responseSchema\":{\"type\":\"OBJECT\",\"properties\":{\"items\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"title\":{\"type\":\"STRING\"},\"site\":{\"type\":\"STRING\",\"enum\":[\"agora\",\"lemesira\"]},\"city\":{\"type\":\"STRING\"},\"match\":{\"type\":\"STRING\",\"enum\":[\"גבוהה\",\"בינונית\",\"נמוכה\"]},\"link\":{\"type\":\"STRING\"}},\"required\":[\"title\",\"site\",\"city\",\"match\",\"link\"]}}},\"required\":[\"items\"]}}}",
+                "requestCompressedContent": true
+            },
+            "metadata": {
+                "designer": {
+                    "x": 2400,
+                    "y": 150,
+                    "name": "Gemini - התאמת מודעות"
+                }
+            }
+        },
+        {
+            "id": 10,
+            "module": "json:ParseJSON",
+            "version": 1,
+            "parameters": {},
+            "mapper": {
+                "json": "{{5.data}}"
+            },
+            "metadata": {
+                "designer": {
+                    "x": 2700,
+                    "y": 150
+                }
+            }
+        },
+        {
+            "id": 30,
+            "module": "json:ParseJSON",
+            "version": 1,
+            "parameters": {
+                "type": 726629
+            },
+            "mapper": {
+                "json": "{{10.candidates[].content.parts[].text}}"
+            },
+            "metadata": {
+                "designer": {
+                    "x": 3000,
+                    "y": 150
+                }
+            }
+        },
+        {
+            "id": 52,
+            "module": "builtin:BasicRouter",
+            "version": 1,
+            "mapper": null,
+            "metadata": {
+                "designer": {
+                    "x": 3300,
+                    "y": 150,
+                    "name": "נמצאו מודעות?"
+                }
+            },
+            "routes": [
+                {
+                    "flow": [
+                        {
+                            "id": 31,
+                            "module": "builtin:BasicFeeder",
+                            "version": 1,
+                            "parameters": {},
+                            "filter": {
+                                "name": "נמצאו מודעות",
+                                "conditions": [
+                                    [
+                                        {
+                                            "a": "{{length(30.items)}}",
+                                            "b": "0",
+                                            "o": "number:greater"
+                                        }
+                                    ]
+                                ]
+                            },
+                            "mapper": {
+                                "array": "{{30.items}}"
+                            },
+                            "metadata": {
+                                "designer": {
+                                    "x": 3600,
+                                    "y": 0
+                                }
+                            }
+                        },
+                        {
+                            "id": 32,
+                            "module": "util:ComposeTransformer",
+                            "version": 1,
+                            "parameters": {},
+                            "filter": {
+                                "name": "בדיקה דטרמיניסטית: קישור מאגורה/למסירה בלבד",
+                                "conditions": [
+                                    [
+                                        {
+                                            "a": "{{31.link}}",
+                                            "o": "exist"
+                                        },
+                                        {
+                                            "a": "{{31.link}}",
+                                            "b": "http",
+                                            "o": "text:notcontain:ci"
+                                        },
+                                        {
+                                            "a": "{{31.site}}",
+                                            "b": "agora",
+                                            "o": "text:equal"
+                                        }
+                                    ],
+                                    [
+                                        {
+                                            "a": "{{31.link}}",
+                                            "o": "exist"
+                                        },
+                                        {
+                                            "a": "{{31.link}}",
+                                            "b": "http",
+                                            "o": "text:notcontain:ci"
+                                        },
+                                        {
+                                            "a": "{{31.site}}",
+                                            "b": "lemesira",
+                                            "o": "text:equal"
+                                        }
+                                    ],
+                                    [
+                                        {
+                                            "a": "{{31.link}}",
+                                            "b": "agora.co.il",
+                                            "o": "text:contain:ci"
+                                        }
+                                    ],
+                                    [
+                                        {
+                                            "a": "{{31.link}}",
+                                            "b": "lemesira.co.il",
+                                            "o": "text:contain:ci"
+                                        }
+                                    ]
+                                ]
+                            },
+                            "mapper": {
+                                "value": "{{if(contains(31.link; \"http\"); \"\"; if(31.site = \"agora\"; \"https://www.agora.co.il/\"; \"https://lemesira.co.il/\"))}}{{if(contains(31.link; \"http\"); 31.link; if(substring(31.link; 0; 1) = \"/\"; substring(31.link; 1; length(31.link)); 31.link))}}"
+                            },
+                            "metadata": {
+                                "designer": {
+                                    "x": 3900,
+                                    "y": 0
+                                }
+                            }
+                        },
+                        {
+                            "id": 33,
+                            "module": "util:TextAggregator",
+                            "version": 1,
+                            "parameters": {
+                                "feeder": 31,
+                                "rowSeparator": "other",
+                                "otherRowSeparator": ","
+                            },
+                            "mapper": {
+                                "value": "{\"source_site\":\"{{if(31.site = \"agora\"; \"אגורה\"; \"למסירה\")}}\",\"title\":\"{{escapeJSON(31.title)}}\",\"raw_city\":\"{{escapeJSON(31.city)}}\",\"style_match_level\":\"{{31.match}}\",\"listing_url\":\"{{escapeJSON(32.value)}}\"}"
+                            },
+                            "metadata": {
+                                "designer": {
+                                    "x": 4200,
+                                    "y": 0,
+                                    "name": "איסוף המודעות למערך JSON"
+                                }
+                            }
+                        },
+                        {
+                            "id": 50,
+                            "module": "http:MakeRequest",
+                            "version": 4,
+                            "parameters": {
+                                "tlsType": "",
+                                "authenticationType": "noAuth"
+                            },
+                            "filter": {
+                                "name": "נשארה לפחות מודעה אחת",
+                                "conditions": [
+                                    [
+                                        {
+                                            "a": "{{33.text}}",
+                                            "o": "exist"
+                                        }
+                                    ]
+                                ]
+                            },
+                            "mapper": {
+                                "url": "https://secondhand-roomfit-group14.onrender.com/api/webhook/raw-matches",
+                                "method": "post",
+                                "headers": [
+                                    {
+                                        "name": "Content-Type",
+                                        "value": "application/json"
+                                    },
+                                    {
+                                        "name": "X-Webhook-Secret",
+                                        "value": "REDACTED"
+                                    }
+                                ],
+                                "timeout": "120",
+                                "contentType": "json",
+                                "inputMethod": "jsonString",
+                                "shareCookies": false,
+                                "parseResponse": true,
+                                "allowRedirects": true,
+                                "stopOnHttpError": true,
+                                "jsonStringBodyContent": "{\"search_id\": {{1.search_id}}, \"trigger_source\": \"make_webhook\", \"matches\": [{{33.text}}]}",
+                                "requestCompressedContent": true
+                            },
+                            "metadata": {
+                                "designer": {
+                                    "x": 4520,
+                                    "y": 0,
+                                    "name": "שליחת ההתאמות לאתר RoomFit"
+                                }
+                            }
+                        }
+                    ]
+                },
+                {
+                    "flow": [
+                        {
+                            "id": 53,
+                            "module": "http:MakeRequest",
+                            "version": 4,
+                            "parameters": {
+                                "tlsType": "",
+                                "authenticationType": "noAuth"
+                            },
+                            "filter": {
+                                "name": "לא נמצאו מודעות",
+                                "conditions": [
+                                    [
+                                        {
+                                            "a": "{{length(30.items)}}",
+                                            "b": "0",
+                                            "o": "number:equal"
+                                        }
+                                    ]
+                                ]
+                            },
+                            "mapper": {
+                                "url": "https://secondhand-roomfit-group14.onrender.com/api/webhook/raw-matches",
+                                "method": "post",
+                                "headers": [
+                                    {
+                                        "name": "Content-Type",
+                                        "value": "application/json"
+                                    },
+                                    {
+                                        "name": "X-Webhook-Secret",
+                                        "value": "REDACTED"
+                                    }
+                                ],
+                                "timeout": "120",
+                                "contentType": "json",
+                                "inputMethod": "jsonString",
+                                "shareCookies": false,
+                                "parseResponse": true,
+                                "allowRedirects": true,
+                                "stopOnHttpError": true,
+                                "jsonStringBodyContent": "{\"search_id\": {{1.search_id}}, \"trigger_source\": \"make_webhook\", \"matches\": []}",
+                                "requestCompressedContent": true
+                            },
+                            "metadata": {
+                                "designer": {
+                                    "x": 3600,
+                                    "y": 300,
+                                    "name": "דיווח לאתר: לא נמצאו מודעות"
+                                }
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+    ],
+    "metadata": {
+        "instant": true,
+        "version": 1,
+        "scenario": {
+            "roundtrips": 1,
+            "maxErrors": 3,
+            "autoCommit": true,
+            "sequential": false,
+            "slots": null,
+            "confidential": false,
+            "dataloss": false,
+            "dlq": false
+        },
+        "designer": {
+            "orphans": []
+        },
+        "zone": "eu1.make.com",
+        "notes": []
+    }
+}

@@ -13,6 +13,7 @@ FurnitureHub_PartB/
 ├── static/           # ממשק המשתמש (HTML / CSS / JS) וקבצי PWA
 │   └── assets/       # תמונות האווירה הקבועות של דף הבית
 ├── tests/            # חבילת הבדיקות האוטומטיות (27 בדיקות Pytest)
+├── make_blueprints/  # קבצי ה-JSON המיוצאים מ-Make לתהליך 1 (REDACTED)
 └── data/             # אחסון מקומי זמני (SQLite, העלאות ו-Cache של הדמיות)
     ├── uploads/      # תמונות חדרים, השראה ומוצרים
     └── staged/       # Cache של הדמיות חדר שנוצרו
