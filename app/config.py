@@ -45,9 +45,11 @@ def clear_gemini_model_cooldowns() -> None:
 
 
 def get_ordered_gemini_models(primary_model: str) -> list[str]:
-    """Returns deduplicated model list, skipping cooling-down models whenever >= 2 healthy models are available."""
+    """Returns deduplicated model list, placing fast gemini-3.5-flash-lite ahead of legacy gemini-3.1-flash-lite and skipping cooling-down models."""
     raw: list[str] = []
-    for m in (primary_model, *GEMINI_VISION_FALLBACK_MODELS):
+    p = (primary_model or "").strip()
+    seed = GEMINI_VISION_FALLBACK_MODELS if p in ("", "gemini-3.1-flash-lite") else (p, *GEMINI_VISION_FALLBACK_MODELS)
+    for m in seed:
         name = (m or "").strip()
         if name and name not in raw:
             raw.append(name)

@@ -1506,7 +1506,7 @@ def test_gemini_vision_automatic_model_failover_and_cooldown(monkeypatch):
 
     app_config.clear_gemini_model_cooldowns()
     monkeypatch.setenv("GEMINI_API_KEY", "live-mock-key")
-    monkeypatch.setenv("GEMINI_TEXT_MODEL", "gemini-3.1-flash-lite")
+    monkeypatch.setenv("GEMINI_TEXT_MODEL", "gemini-primary-test")
 
     called_urls: list[str] = []
 
@@ -1520,7 +1520,7 @@ def test_gemini_vision_automatic_model_failover_and_cooldown(monkeypatch):
 
     def fake_post(url, json=None, timeout=None):
         called_urls.append(url)
-        if "gemini-3.1-flash-lite" in url:
+        if "gemini-primary-test" in url:
             return _FakeResp(503, {"error": {"code": 503, "message": "high demand"}})
         return _FakeResp(
             200,

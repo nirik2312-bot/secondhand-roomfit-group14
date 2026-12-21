@@ -1539,20 +1539,23 @@ h1, h2, h3, .brand-wordmark {
 
 .data-table th,
 .data-table td {
-  padding: 9px 6px;
+  padding: 8px 5px;
   text-align: right;
   border-bottom: 1px solid var(--hairline);
   vertical-align: top;
-  font-size: 0.78rem;
+  font-size: 0.76rem;
+  max-width: 150px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .data-table td:last-child {
-  min-width: 120px;
-  max-width: 190px;
+  min-width: 110px;
+  max-width: 210px;
   overflow-wrap: anywhere;
   word-break: break-word;
   text-align: right;
-  font-size: 0.73rem;
+  font-size: 0.72rem;
 }
 
 .data-table thead th {
