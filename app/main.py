@@ -4,6 +4,7 @@ import csv
 import hmac
 import io
 import ipaddress
+import json
 import re
 import socket
 import threading
@@ -474,6 +475,54 @@ def _execute_local_search_job(
     return enrich_summary
 
 
+def _execute_make_with_safety_fallback(
+    search_id: int,
+    furniture_type: str,
+    norm_city: str,
+    run_id: str,
+    make_dispatched: bool,
+    wait_seconds: float = 20.0,
+) -> None:
+    """
+    Make-First Resilience Watchdog:
+    1. Waits up to `wait_seconds` for Daniel's Make Scenario (Process 1) to deliver matches to /api/webhook/raw-matches.
+    2. If Make delivers matches -> exits cleanly (100% Make-driven Process 1, zero duplicate scanning).
+    3. If Make failed, was paused, ran out of free ops, or returned 0 matches -> falls back cleanly to local Process 1
+       so the user NEVER gets an empty gallery. Late Make callbacks are deduplicated deterministically via SHA-256.
+    """
+    try:
+        if make_dispatched and wait_seconds > 0:
+            deadline = time.monotonic() + wait_seconds
+            while time.monotonic() < deadline:
+                with get_conn() as conn:
+                    cnt = conn.execute(
+                        "SELECT COUNT(*) FROM raw_matches WHERE search_id = ?",
+                        (search_id,),
+                    ).fetchone()[0]
+                if int(cnt or 0) > 0:
+                    return
+                time.sleep(2.0)
+        log_audit(
+            run_id=f"FB-{uuid.uuid4().hex[:6]}",
+            search_id=search_id,
+            process_name="Process1_MakeFallback",
+            trigger_source="web_app_submit",
+            status="FALLBACK_TRIGGERED",
+            provider_used="agora_lemesira_http",
+            details="make_no_callback_within_window" if make_dispatched else "make_dispatch_failed",
+        )
+        _execute_local_search_job(
+            search_id,
+            furniture_type,
+            norm_city,
+            run_id,
+            is_async_full_scan=True,
+        )
+    finally:
+        with _SEARCH_RUN_LOCK:
+            _RUNNING_SEARCH_IDS.discard(search_id)
+
+
 @app.post("/api/searches")
 def create_search(
     background_tasks: BackgroundTasks,
@@ -538,7 +587,7 @@ def create_search(
     enrich_summary: Optional[dict[str, Any]] = None
 
     if settings["MAKE_WEBHOOK_URL"]:
-        # Production path: fire Daniel's Make Process 1 via Instant Custom Webhook
+        # Production path: fire Daniel's Make Process 1 via Instant Custom Webhook (with automatic safety fallback!)
         make_payload = {
             "search_id": search_id,
             "furniture_type": furniture_type,
@@ -549,6 +598,7 @@ def create_search(
             "callback_url": f"{settings['PUBLIC_BASE_URL']}/api/webhook/raw-matches",
             "trigger_source": "web_app_submit",
         }
+        make_ok = False
         try:
             r = requests.post(
                 settings["MAKE_WEBHOOK_URL"],
@@ -556,12 +606,13 @@ def create_search(
                 headers={"X-Webhook-Secret": settings["WEBHOOK_SHARED_SECRET"]},
                 timeout=15,
             )
+            make_ok = r.status_code < 400
             log_audit(
                 run_id=run_id,
                 search_id=search_id,
                 process_name="Process1_MakeTrigger",
                 trigger_source="web_app_submit",
-                status="DISPATCHED" if r.status_code < 400 else "FAILED",
+                status="DISPATCHED" if make_ok else "FAILED",
                 provider_used="make_webhook",
                 duration_ms=int((time.perf_counter() - t0) * 1000),
                 details=f"http_status={r.status_code}",
@@ -575,8 +626,31 @@ def create_search(
                 status="FAILED",
                 provider_used="make_webhook",
                 duration_ms=int((time.perf_counter() - t0) * 1000),
-                details=str(exc),
+                details=str(exc)[:240],
             )
+        if async_mode:
+            pipeline_mode = "local_async"
+            with _SEARCH_RUN_LOCK:
+                _RUNNING_SEARCH_IDS.add(search_id)
+                _SEARCH_PROGRESS[search_id] = {"total": 0, "processed": 0, "approved": 0}
+            background_tasks.add_task(
+                _execute_make_with_safety_fallback,
+                search_id,
+                furniture_type,
+                norm_city,
+                run_id,
+                make_ok,
+            )
+            return {
+                "ok": True,
+                "search_id": search_id,
+                "status": "Active",
+                "pipeline_mode": pipeline_mode,
+                "make_dispatched": make_ok,
+                "room_image_url": room_url,
+                "inspiration_image_url": insp_url,
+                "enrich_summary": None,
+            }
     else:
         if async_mode:
             # Mobile-safe async path: return immediately so iOS/Android app-switching never kills the search
@@ -757,8 +831,24 @@ def webhook_raw_matches(
     expected_secret = settings["WEBHOOK_SHARED_SECRET"]
     if settings["REQUIRE_WEBHOOK_SECRET"]:
         if not x_webhook_secret or not hmac.compare_digest(x_webhook_secret, expected_secret):
+            log_audit(
+                run_id=f"WH-{uuid.uuid4().hex[:6]}",
+                process_name="Process2_WebhookGate",
+                trigger_source="make_webhook",
+                status="FAILED",
+                provider_used="make_webhook",
+                details="HTTP_401:INVALID_WEBHOOK_SECRET",
+            )
             raise HTTPException(status_code=401, detail="Invalid webhook secret")
     elif x_webhook_secret and not hmac.compare_digest(x_webhook_secret, expected_secret):
+        log_audit(
+            run_id=f"WH-{uuid.uuid4().hex[:6]}",
+            process_name="Process2_WebhookGate",
+            trigger_source="make_webhook",
+            status="FAILED",
+            provider_used="make_webhook",
+            details="HTTP_401:INVALID_WEBHOOK_SECRET",
+        )
         raise HTTPException(status_code=401, detail="Invalid webhook secret")
 
     try:
@@ -766,11 +856,35 @@ def webhook_raw_matches(
         if search_id < 1:
             raise ValueError("search_id must be >= 1")
     except Exception as exc:
+        log_audit(
+            run_id=f"WH-{uuid.uuid4().hex[:6]}",
+            process_name="Process2_WebhookGate",
+            trigger_source="make_webhook",
+            status="FAILED",
+            provider_used="make_webhook",
+            details=f"HTTP_400:INVALID_SEARCH_ID:{str(raw_body.get('search_id'))[:40]}",
+        )
         raise HTTPException(status_code=400, detail="שדה search_id חסר או לא תקין") from exc
 
     trigger_source = str(raw_body.get("trigger_source") or "make_webhook").strip()
     raw_list = raw_body.get("matches")
+    if isinstance(raw_list, str):
+        try:
+            raw_list = json.loads(raw_list)
+        except Exception:
+            raw_list = None
+    if isinstance(raw_list, dict):
+        raw_list = [raw_list]
     if not isinstance(raw_list, list):
+        log_audit(
+            run_id=f"WH-{uuid.uuid4().hex[:6]}",
+            search_id=search_id,
+            process_name="Process2_WebhookGate",
+            trigger_source=trigger_source,
+            status="FAILED",
+            provider_used="make_webhook",
+            details=f"HTTP_400:MATCHES_NOT_LIST:type={type(raw_body.get('matches')).__name__}",
+        )
         raise HTTPException(status_code=400, detail="שדה matches חייב להיות רשימה")
 
     valid_matches: list[RawMatchInput] = []
@@ -789,6 +903,8 @@ def webhook_raw_matches(
             )
             pre_quarantined += 1
 
+    with _SEARCH_RUN_LOCK:
+        _RUNNING_SEARCH_IDS.add(search_id)
     try:
         res = run_process2_enrich(
             RawMatchesWebhookPayload(
@@ -802,6 +918,9 @@ def webhook_raw_matches(
         return res
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    finally:
+        with _SEARCH_RUN_LOCK:
+            _RUNNING_SEARCH_IDS.discard(search_id)
 
 
 def _query_catalog(

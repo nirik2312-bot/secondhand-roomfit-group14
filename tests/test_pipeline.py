@@ -1680,6 +1680,89 @@ def test_cloudflare_real_429_daily_quota_syncs_immediately_and_preserves_cache(i
         assert r_cache["ok"] is True and r_cache["cache_hit"] is True and r_cache["provider_used"] == "cache"
 
 
+def test_make_webhook_flexible_payload_and_safety_fallback(isolated_env, monkeypatch):
+    """Verifies Make webhook accepts JSON-string/single-dict matches, logs 400 errors to /admin, and falls back if Make doesn't call back."""
+    import json as _json
+
+    client = TestClient(main.app)
+    sid = _seed_search(isolated_env["uploads"], isolated_env["db"])
+    prod_file = isolated_env["uploads"] / "make_flex.png"
+    prod_file.write_bytes(_make_sample_image())
+
+    single_match = {
+        "source_site": "למסירה",
+        "title": "שידה מ-Make",
+        "raw_city": "באר שבע",
+        "style_match_level": "גבוהה",
+        "listing_url": "https://lemesira.co.il/listings/make-flex-1",
+        "image_url": "/media/uploads/make_flex.png",
+        "description": "שידה במצב טוב",
+    }
+
+    with patch.object(
+        process2_enricher,
+        "extract_attributes_with_gemini",
+        return_value=(
+            {
+                "item_condition": "טוב",
+                "size_class": "בינוני",
+                "floor_no_elevator": False,
+                "neighborhood": "",
+                "short_summary_he": "שידה מ-Make",
+            },
+            "gemini_text",
+        ),
+    ):
+        # 1. JSON-encoded string matches array (common Make HTTP Raw JSON output)
+        r_str = client.post(
+            "/api/webhook/raw-matches",
+            json={
+                "search_id": sid,
+                "trigger_source": "make_webhook",
+                "matches": _json.dumps([single_match]),
+            },
+            headers={"X-Webhook-Secret": "group14-partb-secret"},
+        )
+        assert r_str.status_code == 200
+        assert r_str.json()["items_approved"] == 1
+
+        # 2. Single dict (unwrapped) -> cleanly accepted (deduped against #1 via SHA-256)
+        r_dict = client.post(
+            "/api/webhook/raw-matches",
+            json={"search_id": sid, "trigger_source": "make_webhook", "matches": single_match},
+            headers={"X-Webhook-Secret": "group14-partb-secret"},
+        )
+        assert r_dict.status_code == 200
+        assert r_dict.json()["items_quarantined"] == 1
+
+    # 3. Malformed payload logs diagnostic row to pipeline_audit_log for /admin visibility
+    r_bad = client.post(
+        "/api/webhook/raw-matches",
+        json={"search_id": sid, "matches": 12345},
+        headers={"X-Webhook-Secret": "group14-partb-secret"},
+    )
+    assert r_bad.status_code == 400
+    logs = client.get("/api/logs?limit=10").json()
+    assert any(l["process_name"] == "Process2_WebhookGate" and l["status"] == "FAILED" for l in logs)
+
+    # 4. Make-First + Safety Fallback when Make webhook accepts but never calls back
+    monkeypatch.setenv("MAKE_WEBHOOK_URL", "https://hook.eu1.make.com/fake-test-hook")
+    fallback_ran = []
+
+    class _FakeMake200:
+        status_code = 200
+        text = "Accepted"
+
+    with (
+        patch.object(main.requests, "post", return_value=_FakeMake200()),
+        patch.object(main, "_execute_local_search_job", side_effect=lambda *a, **kw: fallback_ran.append(a[0])),
+        patch.object(main, "_execute_make_with_safety_fallback", wraps=main._execute_make_with_safety_fallback),
+    ):
+        main._execute_make_with_safety_fallback(sid + 999, "ספה", "באר שבע", "P1-test", True, wait_seconds=0.05)
+    assert fallback_ran == [sid + 999]
+
+
+
 
 
 
