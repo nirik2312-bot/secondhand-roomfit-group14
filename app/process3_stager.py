@@ -435,7 +435,8 @@ def _verify_staging_fidelity_with_gemini(
             "Inspect ALL THREE checks strictly and return JSON only:\n"
             '- "room_preserved": true ONLY if Image 3 is 100% the USER\'S room from Image 1 (same plain walls, windows/lack of windows, floor, TV/decor); '
             "MUST be false if ANY seller wall texture (brick/sliding doors/windows), rug, sofa, or secondary furniture from Image 2 leaked into Image 3, "
-            "even if some of the user's floor or foreground objects were kept.\n"
+            "even if some of the user's floor or foreground objects were kept, OR if Image 3 accidentally erased major UNRELATED existing furniture from Image 1 "
+            f"(for example, deleting an existing sofa, bed, table, or TV that is NOT a {furniture_type_en}).\n"
             '- "product_faithful": true ONLY if the placed furniture in Image 3 faithfully matches Image 2 in exact structure, '
             "section/column/drawer/door/shelf/slat count, headboard/footboard/side-rail height, silhouette, and main colors; "
             "MUST be false if it repainted an old piece from Image 1, changed low 2-3 slat rails into a tall 5-slat headboard, dropped or added drawers/columns, or altered the piece's height/profile.\n"
