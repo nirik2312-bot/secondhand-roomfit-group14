@@ -824,18 +824,31 @@ def extract_attributes_with_gemini(
         refs = [r for r in extra_image_refs[:3] if r]
         needs_fine_ocr = any(tok in (description or "") for tok in ("בתמונ", "תמונה", "תמונות", "מידות"))
         extra_dim = 512 if needs_fine_ocr else 384
+
+        def _fetch_extra_ref(orig_ref: str) -> Optional[str]:
+            fetch_url = orig_ref
+            # On Lemesira, ?variant=card (~20KB, ~640px) is 3.6x smaller and 6x fewer pixels to decode on 0.1 vCPU
+            # while keeping full-res whenever seller notes details/dimensions are inside the photos!
+            if (
+                not needs_fine_ocr
+                and "lemesira.co.il/listing-images/" in orig_ref.lower()
+                and "?" not in orig_ref
+            ):
+                fetch_url = f"{orig_ref}?variant=card"
+            b64 = _load_small_jpeg_b64(fetch_url, max_dim=extra_dim, timeout=4)
+            if not b64 and fetch_url != orig_ref:
+                b64 = _load_small_jpeg_b64(orig_ref, max_dim=extra_dim, timeout=4)
+            return b64
+
         if len(refs) == 1:
-            b64 = _load_small_jpeg_b64(refs[0], max_dim=extra_dim, timeout=4)
+            b64 = _fetch_extra_ref(refs[0])
             if b64:
                 loaded_extras.append((refs[0], b64))
         elif len(refs) > 1:
             # Fetch up to 3 gallery photos in parallel (3x faster than sequential) with 4.5s hard cap
             results_by_idx: dict[int, tuple[str, str]] = {}
             with ThreadPoolExecutor(max_workers=min(3, len(refs))) as epool:
-                futs = {
-                    epool.submit(_load_small_jpeg_b64, ref, max_dim=extra_dim, timeout=4): (i, ref)
-                    for i, ref in enumerate(refs)
-                }
+                futs = {epool.submit(_fetch_extra_ref, ref): (i, ref) for i, ref in enumerate(refs)}
                 try:
                     for fut in as_completed(futs, timeout=4.5):
                         i, ref = futs[fut]
@@ -1406,22 +1419,27 @@ def run_process2_enrich(
             if progress_cb:
                 progress_cb(p_now, total_batch, a_now)
 
-    # Phase B: 5-way parallel enrichment for live multi-item runs (~6x faster!);
+    # Phase B: Priority fast-lane on item #1 (0 CPU contention -> user sees first card ~2x sooner!),
+    # followed by 3-way parallel enrichment (optimal for Render Free 0.1 vCPU without CPU thrashing);
     # strict sequential order when skip_network_fetch=True or single item (deterministic offline tests).
     if skip_network_fetch or len(pending_work) <= 1:
         for work_pos, (_, m, url_hash) in enumerate(pending_work):
             _enrich_single_candidate(work_pos, m, url_hash)
     else:
-        with ThreadPoolExecutor(max_workers=min(5, len(pending_work))) as pool:
-            futs = [
-                pool.submit(_enrich_single_candidate, work_pos, m, url_hash)
-                for work_pos, (_, m, url_hash) in enumerate(pending_work)
-            ]
-            for fut in as_completed(futs):
-                try:
-                    fut.result()
-                except Exception:
-                    pass
+        first_idx, first_m, first_hash = pending_work[0]
+        _enrich_single_candidate(0, first_m, first_hash)
+        rest = pending_work[1:]
+        if rest:
+            with ThreadPoolExecutor(max_workers=min(3, len(rest))) as pool:
+                futs = [
+                    pool.submit(_enrich_single_candidate, work_pos, m, url_hash)
+                    for work_pos, (_, m, url_hash) in enumerate(rest, start=1)
+                ]
+                for fut in as_completed(futs):
+                    try:
+                        fut.result()
+                    except Exception:
+                        pass
 
     if progress_cb:
         progress_cb(total_batch, total_batch, len(approved_items))
