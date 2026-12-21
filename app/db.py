@@ -324,6 +324,9 @@ def get_daily_image_usage(
             cache_hits_saved += 1
         elif "fallback" in (r["provider_used"] or "").lower():
             fallback_used += 1
+        elif "9b_escalated" in (r["provider_used"] or "").lower() or "fidelity_9b_escalated=true" in (r["details"] or ""):
+            primary_used += 3
+            fallback_used += 1
         else:
             det = r["details"] or ""
             if "fidelity_erase_retry=true" in det:

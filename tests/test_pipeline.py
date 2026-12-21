@@ -1210,7 +1210,10 @@ def test_process3_gemini_fidelity_gate_triggers_erase_then_insert_retry(isolated
         patch.object(
             process3_stager,
             "_verify_staging_fidelity_with_gemini",
-            return_value=(False, "product_drift", "Draw all 3 wide columns with 2 stacked black drawers on both sides", None),
+            side_effect=[
+                (False, "product_drift", "Draw all 3 wide columns with 2 stacked black drawers on both sides", None),
+                (True, "", "", None),
+            ],
         ) as m_ver,
         patch.object(
             process3_stager,
@@ -1223,7 +1226,7 @@ def test_process3_gemini_fidelity_gate_triggers_erase_then_insert_retry(isolated
         )
 
     assert res["ok"] is True
-    assert m_ver.call_count == 1
+    assert m_ver.call_count == 2
     assert m_erase.call_count == 1
     assert m_two.call_count == 2
     assert "CRITICAL FIDELITY CORRECTION" in prompts_seen[1]

@@ -1204,6 +1204,40 @@ def _run_process3_uncached_locked(
                     generated_bytes = retry_bytes
                     retries_used += 1
                     fidelity_retry_mode = "fidelity_erase_retry=true"
+                    # Stage 2 Escalation (rare ~1 in 10): if a 2nd zero-Neuron Gemini QA check STILL flags scale/structure failure
+                    # AND we have a generous daily Neuron reserve (>= 2,500), escalate once to flux-2-klein-9b on the clean erased room!
+                    fb_model = settings["CLOUDFLARE_FALLBACK_MODEL"]
+                    if (
+                        fb_model
+                        and fb_model != settings["CLOUDFLARE_IMAGE_MODEL"]
+                        and quota_before["neurons_remaining"] >= max(2500, fallback_cost + primary_cost_est * 3)
+                    ):
+                        ok2, _, fix2, _ = _verify_staging_fidelity_with_gemini(
+                            room_jpeg=room_jpeg,
+                            item_jpeg=item_jpeg,
+                            staged_bytes=generated_bytes,
+                            furniture_type_en=ftype_en,
+                            visual_spec_en=visual_spec_en,
+                            dims_en=dims_en,
+                        )
+                        if not ok2:
+                            esc_prompt = (
+                                prompt
+                                + f"\nCRITICAL FINAL SCALE & STRUCTURE CORRECTION: {fix2 or fix_note or 'Match exact physical width, height, and structure of image 1 strictly without stretching.'}"
+                            )
+                            esc_bytes, _, _ = _call_cloudflare_flux_once(
+                                account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
+                                api_token=settings["CLOUDFLARE_API_TOKEN"],
+                                model=fb_model,
+                                prompt=esc_prompt,
+                                room_jpeg=retry_room,
+                                item_jpeg=retry_item_jpeg,
+                            )
+                            if esc_bytes and validate_generated_image_bytes(esc_bytes)[0]:
+                                generated_bytes = esc_bytes
+                                retries_used += 1
+                                provider_used = "cloudflare_flux2_9b_escalated"
+                                fidelity_retry_mode = "fidelity_erase_retry=true, fidelity_9b_escalated=true"
 
     # Normalize & save atomically to deterministic cache path (prevents partial/corrupt files under concurrency)
     tmp_path = out_dir / f".tmp_{uuid.uuid4().hex[:8]}_{cache_filename}"
