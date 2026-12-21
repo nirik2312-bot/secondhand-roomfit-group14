@@ -808,38 +808,60 @@ def _run_process3_uncached_locked(
     dims_en = _dims_to_english(dims_txt)
     size_cls = (item.get("size_class") or "בינוני").strip()
     size_cls_en = SIZE_CLASS_EN.get(size_cls, "medium")
-    ftype_en = FURNITURE_TYPE_EN.get(item["furniture_type"], item["furniture_type"])
+    base_ftype_en = FURNITURE_TYPE_EN.get(item["furniture_type"], item["furniture_type"])
+    ftype_en = base_ftype_en
+
+    # Detect narrow single/twin beds (<= 115 cm wide or youth/single title) so FLUX never gets told "size class: large"
+    # and never stretches a 90-100 cm single bed into a 200 cm king bed!
+    title_desc_blob = f"{item.get('title') or ''} {item.get('description') or ''} {dims_txt}".lower()
+    dim_nums_cm = [float(n.replace(",", ".")) for n in re.findall(r"\d+(?:[.,]\d+)?", dims_txt)]
+    dim_nums_cm = [n * 100.0 if 0.5 <= n <= 3.5 else n for n in dim_nums_cm if n > 0]
+    narrow_bed_hint = ""
+    if item["furniture_type"] == "מיטה":
+        is_single_bed = (
+            any(tok in title_desc_blob for tok in ("יחיד", "נוער", "ילדים", "מיטת יחיד", "מיטת נוער", "מיטת ילדים"))
+            or (len(dim_nums_cm) >= 2 and min(dim_nums_cm) <= 115.0)
+        )
+        if is_single_bed:
+            ftype_en = "narrow single twin bed"
+            size_cls_en = "narrow single/twin (NOT double or king)"
+            narrow_bed_hint = (
+                " CRITICAL SINGLE-BED WIDTH RULE: This is a NARROW SINGLE / TWIN bed (~90-100 cm wide — ONLY HALF the width of a double/king bed, "
+                "wide enough for ONE person only). Leave wide empty floor/rug space on the left and right sides between this narrow bed and any nightstands — "
+                "NEVER stretch or widen it to touch both nightstands!"
+            )
+
     is_est_dims = bool(dims_txt) and ("הערכה" in dims_txt or dims_txt.startswith("~"))
     if dims_txt and not is_est_dims:
         scale_guidance = (
             f'REAL-WORLD SCALE REFERENCE: The exact physical dimensions of this {ftype_en} are "{dims_en}" '
-            f'(size class: {size_cls_en}). Render it strictly at these true-to-life centimeter proportions relative to the room in input_image_0 '
-            "(use architectural anchors: standard ceiling height ~265 cm, interior doors ~200x80 cm, standard sofa height ~80 cm, standard floor tiles ~30-60 cm) "
-            "so the item looks accurately sized in the room — neither oversized nor miniature."
+            f'(size class: {size_cls_en}). Render it strictly at these true-to-life centimeter proportions relative to the room in image 0 '
+            "(use architectural anchors: standard ceiling height ~265 cm, interior doors ~200x80 cm, nightstands ~50-60 cm wide, standard floor tiles ~30-60 cm) "
+            f"so the item looks accurately sized in the room — neither oversized nor miniature.{narrow_bed_hint}"
         )
     elif dims_txt and is_est_dims:
         scale_guidance = (
             f'REAL-WORLD SCALE REFERENCE (approximate visual estimate): Estimated physical dimensions of this {ftype_en} are "{dims_en}" '
             f'(size class: {size_cls_en}). Render it at these realistic human-scale centimeter proportions relative to the room walls, ceiling (~265 cm), '
-            "doors (~200x80 cm), floor tiles (~30-60 cm), and existing furniture in input_image_0 — neither shrunk to the old furniture's size nor miniature."
+            f"doors (~200x80 cm), nightstands (~50-60 cm), floor tiles (~30-60 cm), and existing furniture in image 0.{narrow_bed_hint}"
         )
     else:
         scale_guidance = (
             f'REAL-WORLD SCALE REFERENCE: Size class is "{size_cls_en}" ({size_cls}). '
-            f"Match realistic real-world proportions for a {size_cls_en} {ftype_en} relative to the room walls, ceiling (~265 cm), doors (~200 cm), and existing furniture in input_image_0."
+            f"Match realistic real-world proportions for a {size_cls_en} {ftype_en} relative to the room walls, ceiling (~265 cm), doors (~200 cm), and existing furniture in image 0.{narrow_bed_hint}"
         )
 
     if placement_hint:
         scale_guidance += (
             f'\nUSER PLACEMENT PREFERENCE: "{placement_hint}" — place the item according to this user preference '
-            "inside input_image_0 while strictly keeping the rest of the room architecture and lighting untouched."
+            "inside image 0 while strictly keeping the rest of the room architecture and lighting untouched."
         )
 
     visual_spec_en = (item.get("visual_spec_en") or "").strip()
     if not visual_spec_en:
         visual_spec_en = (
-            f"Exact {ftype_en} photographed in input_image_1 (preserve every drawer, door, open shelf, column count, "
-            f"legs/base, color, and full horizontal width faithfully)."
+            f"Exact {ftype_en} photographed in image 1 (preserve every drawer, door, open shelf, column/slat count, "
+            f"rail height, legs/base, color, and true physical width faithfully)."
         )
 
     prompt = load_prompt_template().format(
@@ -1040,9 +1062,9 @@ def _run_process3_uncached_locked(
             elif quota_before["neurons_remaining"] >= primary_cost_est * 3:
                 # Old furniture repainted or stretched to old footprint -> cleanly erase entire old piece (incl. headboard/bedding/cushions) first!
                 erase_prompt = (
-                    f"In image 0, if an existing {ftype_en} is present, completely remove and erase it (its entire frame, headboard, footboard, "
+                    f"In image 0, if an existing {base_ftype_en} is present, completely remove and erase it (its entire frame, headboard, footboard, "
                     "mattress, bedding, pillows, cushions, shelves, drawers, doors, and legs), revealing completely empty bare wall and clean continuous "
-                    f"floor/rug behind it. If no existing {ftype_en} is present in image 0, leave image 0 completely unchanged. Keep the rest of the room, "
+                    f"floor/rug behind it. If no existing {base_ftype_en} is present in image 0, leave image 0 completely unchanged. Keep the rest of the room, "
                     "walls, floor, lighting, wall art, surrounding furniture, and any TV cleanly intact. Photorealistic interior photo, no text."
                 )
                 cleaned_room_bytes, _, _ = _call_cloudflare_flux_single_input(
