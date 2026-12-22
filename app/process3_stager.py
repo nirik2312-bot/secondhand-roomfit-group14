@@ -365,8 +365,8 @@ def _crop_item_by_box(item_jpeg: bytes, box_1000: Any) -> bytes:
     try:
         y0, x0, y1, x1 = [float(v) for v in norm]
         bw, bh = (x1 - x0) / 1000.0, (y1 - y0) / 1000.0
-        # Only crop when target item is a genuine sub-region of a wider room shot
-        if bw < 0.14 or bh < 0.14 or (bw * bh) > 0.80:
+        # Only crop when target item is a genuine sub-region of a wider room or multi-piece set photo
+        if bw < 0.14 or bh < 0.14 or (bw * bh) > 0.86:
             return item_jpeg
         with Image.open(io.BytesIO(item_jpeg)) as img:
             rgb = ImageOps.exif_transpose(img).convert("RGB")
@@ -493,11 +493,11 @@ def _analyze_scene_before_staging(
             "Return strict JSON only:\n"
             f'- "existing_same_type": true if Image 1 ALREADY contains an existing {base_ftype_en} in the room that will need to be replaced; false if the room is empty or has no existing {base_ftype_en}.\n'
             f'- "tv_on_old_furniture": true ONLY if Image 1 shows a television screen resting directly on top of (or mounted right above) the existing {base_ftype_en} being replaced; else false.\n'
-            '- "preserve_items": short list of 3-5 prominent surrounding objects in Image 1 that MUST stay completely untouched (e.g. ["large black flat-screen TV", "black piano keyboard on left", "acoustic guitar on wall"]).\n'
+            f'- "preserve_items": list ALL 3-6 prominent UNRELATED furniture pieces & objects in Image 1 (EXCLUDING the single {base_ftype_en} being replaced) WITH THEIR EXACT COLOR & MATERIAL so they stay 100% unchanged (e.g. ["white low TV stand/credenza under TV", "large black flat-screen TV", "gray fabric sofa", "black-framed armchair", "striped rug"]).\n'
             f'- "item_visual_spec_en": concise 1-sentence ENGLISH structural blueprint (max 230 chars) of the exact {base_ftype_en} in Image 2 going STRICTLY LEFT-TO-RIGHT: exact column/section count, exact left-to-right arrangement of drawers/doors/open shelves, hardware/handles, step/rail heights, legs/flush base, material and colors.\n'
             '- "seller_clutter_to_omit": concise comma-separated list of any loose non-furniture objects sitting ON TOP OF or INSIDE the target piece in Image 2 that MUST NOT be copied (e.g. "black subwoofer speaker, soundbar, tablet, toys, fiber router, books"); empty string "" if none.\n'
-            f'- "needs_crop": true ONLY if the target {base_ftype_en} in Image 2 occupies LESS than ~45% of Image 2 because Image 2 is a wide multi-furniture room shot (e.g. a coffee table surrounded by a big sofa and brick wall); false if the target piece already fills most of Image 2.\n'
-            f'- "target_box_1000": [ymin, xmin, ymax, xmax] integers in 0..1000 tightly bounding ONLY the single {base_ftype_en} in Image 2, or null if needs_crop is false.'
+            f'- "needs_crop": true if Image 2 shows ANY OTHER prominent furniture piece alongside the target {base_ftype_en} (e.g. a matching TV stand/sideboard/credenza, sofa, cabinet, or chairs in a multi-piece set photo) OR if the target {base_ftype_en} occupies less than ~60% of Image 2; false ONLY if the single {base_ftype_en} stands cleanly alone filling most of Image 2.\n'
+            f'- "target_box_1000": [ymin, xmin, ymax, xmax] integers in 0..1000 tightly bounding ONLY the single {base_ftype_en} in Image 2 (strictly excluding any matching credenza, TV stand, sofa, or second furniture piece), or null if needs_crop is false.'
         )
         parsed, gem_model = _call_gemini_json_with_model(
             parts=[
@@ -596,9 +596,13 @@ def _verify_staging_fidelity_with_gemini(
             f"- Image 2: SELLER'S LISTING PHOTO of a {furniture_type_en} ({visual_spec_en}).{dims_note}\n"
             f"- Image 3: AI-STAGED OUTPUT.\n\n"
             "STEP 1: Observe and inventory BEFORE giving verdicts. Fill every field strictly:\n"
-            '- "image1_room_objects": list the 3-5 largest non-target objects in Image 1 (especially any TV screen, sofa, bed, piano keyboard, dining table, or wall guitar).\n'
+            '- "image1_room_objects": list the 3-6 largest non-target furniture pieces & objects in Image 1 WITH THEIR COLORS (e.g. "white TV stand/credenza", "black TV screen", "gray sofa", "black-framed armchair", "dining table", "piano keyboard").\n'
             '- "missing_major_user_objects": list ONLY major items from image1_room_objects that VANISHED or were removed/greyed-out in Image 3 '
             "(specifically a TV screen, sofa, bed, piano keyboard, or main wall decor — ignore tiny side stools/small plants if a wider console naturally overlaps a corner). Empty list [] if all major items survived!\n"
+            f'- "altered_unrelated_user_furniture": compare EVERY other furniture piece in Image 1 that is NOT the target {furniture_type_en} '
+            "(for example: a TV stand/sideboard/credenza when placing a coffee table, or a sofa/armchair/table/bed/wardrobe when placing another category) between Image 1 and Image 3. "
+            'List ANY unrelated user furniture piece whose color, wood finish, material, drawers/doors, or shape was changed, recolored, or replaced in Image 3 '
+            '(e.g. ["white TV stand under TV changed into dark brown wooden cabinet"]). Empty list [] ONLY if EVERY unrelated furniture piece in Image 1 kept its exact original color, material, and shape in Image 3!\n'
             '- "image2_left_to_right_layout": concise LEFT-TO-RIGHT layout of columns/sections, drawers, doors, open shelves, slats, steps, and color layout of the target piece in Image 2.\n'
             '- "image3_left_to_right_layout": concise LEFT-TO-RIGHT layout ACTUALLY VISIBLE on the placed piece in Image 3.\n'
             '- "structure_exact_match": true ONLY if Image 3 clearly reproduces Image 2\'s exact column/section count, drawer/door vs open-shelf layout, EXACT LEFT-TO-RIGHT ORDER (NOT mirrored or swapped left/right!), rail/step/headboard height, color placement, and silhouette '
@@ -623,6 +627,8 @@ def _verify_staging_fidelity_with_gemini(
             return True, "qa_unavailable", "", None
         missing_raw = parsed.get("missing_major_user_objects")
         missing_items = [str(x).strip() for x in missing_raw if str(x).strip()] if isinstance(missing_raw, list) else []
+        altered_raw = parsed.get("altered_unrelated_user_furniture")
+        altered_items = [str(x).strip() for x in altered_raw if str(x).strip()] if isinstance(altered_raw, list) else []
         seller_leaked = bool(parsed.get("seller_room_leaked", False))
         # Backward-compat support if any mock returns legacy room_preserved / product_faithful keys
         room_ok = bool(parsed.get("room_preserved", True)) and (not seller_leaked)
@@ -636,6 +642,10 @@ def _verify_staging_fidelity_with_gemini(
             miss_txt = ", ".join(missing_items[:4])
             merged_fix = fix_note or f"Keep these user room objects 100% intact and visible: {miss_txt}."
             return False, "missing_user_object", merged_fix[:220], box_clean
+        if altered_items:
+            alt_txt = ", ".join(altered_items[:4])
+            merged_fix = fix_note or f"DO NOT alter, recolor, or replace these unrelated user furniture pieces from image 0: {alt_txt}."
+            return False, "unrelated_furniture_altered", merged_fix[:220], box_clean
         if not struct_ok or not scale_ok:
             return False, "product_drift", fix_note, box_clean
         return True, f"qa_ok:{_qa_model}" if _qa_model else "", "", box_clean
@@ -1181,8 +1191,9 @@ def _run_process3_uncached_locked(
     pre_gem_model = (scene_info.get("gemini_model") or "").strip()
     if preserve_en:
         prompt += (
-            f"\nKEEP 100% INTACT IN image 0: {preserve_en}. "
-            "NEVER remove or grey out any of these user items."
+            f"\nLOCKED UNRELATED FURNITURE IN image 0 (KEEP 100% IDENTICAL IN ORIGINAL COLOR, MATERIAL & SHAPE — "
+            f"NEVER recolor, restyle, swap, wood-match, or remove): {preserve_en}. "
+            f"Replace ONLY the single {base_ftype_en}!"
         )
     if tv_on_old:
         prompt += (
@@ -1204,7 +1215,7 @@ def _run_process3_uncached_locked(
         )
     elif preserve_en:
         targeted_erase_prompt = (
-            f"CRITICAL: KEEP these surrounding room items 100% untouched: {preserve_en}. "
+            f"CRITICAL PRESERVATION LOCK: KEEP ALL these unrelated room furniture pieces & objects 100% untouched in their exact original color and shape: {preserve_en}. "
             + safe_erase_prompt
         )
     else:
@@ -1462,13 +1473,22 @@ def _run_process3_uncached_locked(
                     retries_used += 1
                     fidelity_flags.append("fidelity_crop_retry=true")
 
-            elif failure_type == "missing_user_object":
-                # Major user item (e.g. TV screen or keyboard) vanished during erase -> retry from ORIGINAL room_jpeg!
-                use_model = fb_model if (proactive_erase_used and can_escalate_9b) else settings["CLOUDFLARE_IMAGE_MODEL"]
+            elif failure_type in ("missing_user_object", "unrelated_furniture_altered"):
+                # Major user item vanished OR unrelated user furniture (e.g. white TV stand) was altered/recolored ->
+                # ALWAYS retry from ORIGINAL untouched room_jpeg + tightly cropped single target item!
+                is_altered = failure_type == "unrelated_furniture_altered"
+                use_model = settings["CLOUDFLARE_IMAGE_MODEL"] if (is_altered and not proactive_erase_used) else (
+                    fb_model if (proactive_erase_used and can_escalate_9b) else settings["CLOUDFLARE_IMAGE_MODEL"]
+                )
                 restore_prompt = (
                     prompt
-                    + f"\nCRITICAL RESTORATION RULE: {fix_note or 'KEEP the user TV, keyboard, guitar, and surrounding decor from image 0 100% intact and visible!'} "
-                    f"Replace ONLY the old {base_ftype_en} with the exact 3D structure from image 1 — NEVER erase the TV or copy seller clutter/soundbar from image 1."
+                    + (
+                        f"\nCRITICAL UNRELATED-FURNITURE LOCK: {fix_note or 'Keep EVERY other furniture piece in image 0 100% identical in its original color, wood finish, and shape!'} "
+                        f"Replace ONLY the single {base_ftype_en} with ONLY the isolated {base_ftype_en} from image 1 — NEVER recolor, swap, or wood-match any TV stand, sideboard, sofa, or other furniture in image 0."
+                        if is_altered
+                        else f"\nCRITICAL RESTORATION RULE: {fix_note or 'KEEP the user TV, keyboard, guitar, and surrounding decor from image 0 100% intact and visible!'} "
+                        f"Replace ONLY the old {base_ftype_en} with the exact 3D structure from image 1 — NEVER erase the TV or copy seller clutter/soundbar from image 1."
+                    )
                 )
                 retry_bytes, _, _ = _call_cloudflare_flux_once(
                     account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
@@ -1487,9 +1507,36 @@ def _run_process3_uncached_locked(
                     retries_used += 1
                     if use_model == fb_model:
                         provider_used = "cloudflare_flux2_9b_escalated"
-                        fidelity_flags.append("fidelity_restore_9b=true")
+                        fidelity_flags.append("fidelity_unlock_9b=true" if is_altered else "fidelity_restore_9b=true")
                     else:
-                        fidelity_flags.append("fidelity_restore_retry=true")
+                        fidelity_flags.append("fidelity_unlock_retry=true" if is_altered else "fidelity_restore_retry=true")
+                        # 2nd 0-Neuron QA verification if 4B retry ran: escalate to 9B ONLY if unrelated furniture STILL drifted
+                        neurons_left_2 = max(0, quota_before["neurons_remaining"] - (primary_calls_made * primary_cost_est + fallback_calls_made * fallback_cost))
+                        if is_altered and fb_model and fb_model != settings["CLOUDFLARE_IMAGE_MODEL"] and neurons_left_2 >= max(2500, fallback_cost):
+                            ok2, fail2, fix2, box2 = _verify_staging_fidelity_with_gemini(
+                                room_jpeg=room_jpeg,
+                                item_jpeg=retry_item_jpeg,
+                                staged_bytes=generated_bytes,
+                                furniture_type_en=ftype_en,
+                                visual_spec_en=visual_spec_en,
+                                dims_en=dims_en,
+                            )
+                            if not ok2:
+                                esc_item = _crop_item_by_box(retry_item_jpeg, box2) if box2 else retry_item_jpeg
+                                esc_bytes, _, _ = _call_cloudflare_flux_once(
+                                    account_id=settings["CLOUDFLARE_ACCOUNT_ID"],
+                                    api_token=settings["CLOUDFLARE_API_TOKEN"],
+                                    model=fb_model,
+                                    prompt=restore_prompt + (f" {fix2}" if fix2 else ""),
+                                    room_jpeg=room_jpeg,
+                                    item_jpeg=esc_item,
+                                )
+                                fallback_calls_made += 1
+                                if esc_bytes and validate_generated_image_bytes(esc_bytes)[0]:
+                                    generated_bytes = esc_bytes
+                                    retries_used += 1
+                                    provider_used = "cloudflare_flux2_9b_escalated"
+                                    fidelity_flags.append("fidelity_unlock_9b=true")
 
             elif proactive_erase_used:
                 # Proactive erase-insert on 4b STILL failed structure/scale -> escalate once to 9b (if reserve >= 2500) else 4b retry

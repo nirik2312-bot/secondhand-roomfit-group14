@@ -2055,6 +2055,103 @@ def test_cloudflare_quota_sync_self_heals_after_cooldown_window(isolated_env):
     assert usage2["cloudflare_exhausted"] is True
 
 
+def test_process3_unrelated_furniture_altered_triggers_original_room_lock_retry(isolated_env, monkeypatch):
+    """
+    When Process 3 accidentally alters an unrelated user furniture piece (e.g. turns a white TV stand dark brown
+    while placing a coffee table), Gemini QA returns `unrelated_furniture_altered` and Process 3 retries from the
+    ORIGINAL untouched room_jpeg with an explicit unrelated-furniture lock and cropped item reference.
+    """
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "test-acc")
+    monkeypatch.setenv("CLOUDFLARE_API_TOKEN", "test-tok")
+    monkeypatch.setenv("GEMINI_API_KEY", "live-mock-key")
+
+    sid = _seed_search(isolated_env["uploads"], isolated_env["db"])
+    with db.get_conn(isolated_env["db"]) as conn:
+        conn.execute("UPDATE search_requests SET furniture_type = 'שולחן סלון' WHERE id = ?", (sid,))
+        room_rel = conn.execute("SELECT room_image_path FROM search_requests WHERE id = ?", (sid,)).fetchone()["room_image_path"]
+        room_bytes = (isolated_env["uploads"] / room_rel.split("/media/uploads/", 1)[1]).read_bytes()
+        item_path = isolated_env["uploads"] / "item_unrel.png"
+        item_path.write_bytes(_make_sample_image((90, 55, 30), (140, 95, 60), size=(640, 480)))
+        cur = conn.execute(
+            """
+            INSERT INTO catalog_items (
+                search_id, source_site, title, city, listing_url, url_hash,
+                image_url, description, visual_spec_en, dimensions_text, item_condition, size_class,
+                distance_km, estimated_delivery_ils, total_cost_ils, fit_score, created_at
+            ) VALUES (?, 'למסירה', 'שולחן סלון עץ כהה', 'נתניה',
+                      'https://www.lemesira.co.il/items/999001', 'hash-unrel-001',
+                      '/media/uploads/item_unrel.png', 'שולחן סלון מעץ מלא',
+                      'dark brown rectangular wooden coffee table',
+                      '120x60x45 ס"מ', 'כמו חדש', 'בינוני', 119.0, 200, 200, 85, ?)
+            """,
+            (sid, db.utc_now_iso()),
+        )
+        item_id = int(cur.lastrowid)
+
+    erased_bytes = _make_sample_image((180, 175, 165), (210, 205, 195), size=(640, 480))
+    bad_bytes = _make_sample_image((60, 40, 30), (110, 80, 60), size=(640, 480))
+    fixed_bytes = _make_sample_image((220, 220, 215), (90, 60, 40), size=(640, 480))
+
+    flux_calls = []
+
+    def fake_flux_once(*, account_id, api_token, model, prompt, room_jpeg, item_jpeg):
+        flux_calls.append({"model": model, "prompt": prompt, "room_jpeg": room_jpeg})
+        return (bad_bytes if len(flux_calls) == 1 else fixed_bytes), 200, "OK"
+
+    def fake_qa_json(*, parts, timeout=14, max_models=4):
+        return (
+            {
+                "image1_room_objects": ["white TV stand under TV", "black TV screen", "gray sofa"],
+                "missing_major_user_objects": [],
+                "altered_unrelated_user_furniture": ["white TV stand under TV turned into dark brown wood cabinet"],
+                "image2_left_to_right_layout": "dark brown rectangular coffee table",
+                "image3_left_to_right_layout": "dark brown rectangular coffee table",
+                "structure_exact_match": True,
+                "seller_room_leaked": False,
+                "scale_accurate": True,
+                "target_box_1000": [300, 200, 800, 800],
+                "fix_instruction": "Keep the white TV stand under the TV 100% white and unchanged.",
+            },
+            "gemini-3.5-flash-lite",
+        )
+
+    with (
+        patch.object(
+            process3_stager,
+            "_analyze_scene_before_staging",
+            return_value={
+                "existing_same_type": True,
+                "tv_on_old_furniture": False,
+                "preserve_items_en": "white low TV stand under TV, black flat-screen TV, gray fabric sofa",
+                "item_visual_spec_en": "dark brown rectangular wooden coffee table",
+                "seller_clutter_to_omit": "",
+                "needs_crop": False,
+                "target_box_1000": None,
+                "gemini_model": "gemini-3.5-flash-lite",
+            },
+        ),
+        patch.object(process3_stager, "_call_cloudflare_flux_single_input", return_value=(erased_bytes, 200, "OK")),
+        patch.object(process3_stager, "_call_cloudflare_flux_once", side_effect=fake_flux_once),
+        patch.object(process3_stager, "_call_gemini_json_with_model", side_effect=fake_qa_json),
+    ):
+        res = process3_stager.run_process3_stage_item(
+            item_id,
+            db_path=isolated_env["db"],
+            staged_dir=isolated_env["staged"],
+            sleep_fn=lambda _: None,
+        )
+
+    assert res["ok"] is True
+    assert len(flux_calls) == 2
+    # Pass 1 used erased_bytes, while Retry MUST revert to ORIGINAL room_jpeg (NOT erased_bytes) with lock prompt!
+    assert flux_calls[0]["room_jpeg"] == erased_bytes
+    assert flux_calls[1]["room_jpeg"] != erased_bytes
+    assert flux_calls[1]["room_jpeg"].startswith(b"\xff\xd8")
+    assert "CRITICAL UNRELATED-FURNITURE LOCK" in flux_calls[1]["prompt"]
+    assert "white TV stand" in flux_calls[1]["prompt"]
+
+
+
 
 
 
