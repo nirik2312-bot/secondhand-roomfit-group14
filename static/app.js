@@ -321,7 +321,10 @@ function moveTabIndicator() {
 function switchTab(tabName) {
   if (state.activeTab === tabName && $(`tab-${tabName}`)?.classList.contains("active")) {
     if (tabName === "catalog") loadCatalog();
-    if (tabName === "audit") loadAuditAndQuarantine();
+    if (tabName === "audit") {
+      nextPanel.querySelectorAll(".reveal").forEach((el) => el.classList.add("in-view"));
+      loadAuditAndQuarantine();
+    }
     return;
   }
 
@@ -355,7 +358,10 @@ function switchTab(tabName) {
     window.scrollTo({ top: 0, behavior: "smooth" });
     requestAnimationFrame(() => observeReveals(nextPanel));
     if (tabName === "catalog") loadCatalog();
-    if (tabName === "audit") loadAuditAndQuarantine();
+    if (tabName === "audit") {
+      nextPanel.querySelectorAll(".reveal").forEach((el) => el.classList.add("in-view"));
+      loadAuditAndQuarantine();
+    }
   };
 
   if (prevPanel && prevPanel !== nextPanel) {
@@ -1392,13 +1398,22 @@ function statusPillClass(status) {
 }
 
 async function loadAuditAndQuarantine() {
+  const auditPanel = $("tab-audit");
+  if (auditPanel) {
+    auditPanel.querySelectorAll(".reveal").forEach((el) => el.classList.add("in-view"));
+  }
+  const logBody = $("auditLogBody");
+  if (logBody && !logBody.children.length) {
+    logBody.innerHTML = `<tr><td colspan="10" style="text-align:center;color:#6e6e73;">טוען את לוג ריצות הצינור...</td></tr>`;
+  }
   let logs, quar, quota, meta;
   try {
+    const noStore = { cache: "no-store" };
     const [logsRes, quarRes, quotaRes, metaRes] = await Promise.all([
-      fetch("/api/logs"),
-      fetch("/api/quarantine"),
-      fetch("/api/quota-status"),
-      fetch("/api/meta"),
+      fetch("/api/logs", noStore),
+      fetch("/api/quarantine", noStore),
+      fetch("/api/quota-status", noStore),
+      fetch("/api/meta", noStore),
     ]);
     [logs, quar, quota, meta] = await Promise.all([
       safeJson(logsRes),
