@@ -116,48 +116,6 @@
             }
         },
         {
-            "id": 15,
-            "module": "http:MakeRequest",
-            "version": 4,
-            "parameters": {
-                "tlsType": "",
-                "authenticationType": "noAuth"
-            },
-            "mapper": {
-                "url": "https://lemesira.co.il/search?q={{3.furniture_type}}&category=furniture-home",
-                "method": "get",
-                "timeout": "40",
-                "shareCookies": false,
-                "parseResponse": false,
-                "allowRedirects": true,
-                "stopOnHttpError": true,
-                "requestCompressedContent": true
-            },
-            "metadata": {
-                "designer": {
-                    "x": 1500,
-                    "y": 150
-                }
-            }
-        },
-        {
-            "id": 14,
-            "module": "json:TransformToJSON",
-            "version": 1,
-            "parameters": {
-                "space": ""
-            },
-            "mapper": {
-                "object": "{{15.data}}"
-            },
-            "metadata": {
-                "designer": {
-                    "x": 1800,
-                    "y": 150
-                }
-            }
-        },
-        {
             "id": 9,
             "module": "regexp:HTMLToText",
             "version": 1,
@@ -165,11 +123,11 @@
             "mapper": {
                 "html": "{{4.data}}",
                 "newline": "lf",
-                "uppercaseHeadings": true
+                "uppercaseHeadings": false
             },
             "metadata": {
                 "designer": {
-                    "x": 2100,
+                    "x": 1500,
                     "y": 150
                 }
             }
@@ -182,11 +140,11 @@
                 "space": ""
             },
             "mapper": {
-                "object": "{{substring(9.text; 0; 12000)}}"
+                "object": "{{substring(9.text; 0; 18000)}}"
             },
             "metadata": {
                 "designer": {
-                    "x": 2400,
+                    "x": 1800,
                     "y": 150
                 }
             }
@@ -215,12 +173,12 @@
                 "parseResponse": true,
                 "allowRedirects": true,
                 "stopOnHttpError": true,
-                "jsonStringBodyContent": "{\"contents\":[{\"parts\":[{\"text\":\"המשתמש מחפש רהיט מסוג: {{escapeJSON(3.furniture_type)}} באזור/עיר: {{escapeJSON(3.city)}}. לפניך תוכן מדפי החיפוש של אגורה ושל למסירה (ואם המשתמש העלה תמונת השראה, היא מצורפת). משימתך: 1. עבור על רשימת המודעות בתוכן. כל מודעה מופיעה כשם המודעה ואחריו הקישור שלה בסוגריים מרובעים, ואחריה שם היישוב. 2. בחר מודעות שהרהיט בהן הוא מהסוג המבוקש או סוג קרוב לו (כולל הטיות ומילים נרדפות, למשל עבור 'שידה / קומודה' גם 'שידת קומודה', 'שידת מגירות', 'שידה'). אל תבחר רהיט מסוג אחר לגמרי. 3. אם צורפה תמונה, דרג את ההתאמה לפי הדמיון לתמונה (סגנון, חומר, צבע). אם לא צורפה תמונה, דרג לפי מידת ההתאמה של שם המודעה לסוג הרהיט. 4. תן עדיפות למודעות בעיר {{escapeJSON(3.city)}} ובסביבתה, ואם אין מספיק השלם ממקומות אחרים. 5. החזר עד 4 מודעות. אם יש בתוכן לפחות מודעה אחת מהסוג המבוקש, חובה להחזיר אותה. החזר items ריק רק אם אין אף מודעה מהסוג הזה. 6. בשדה link העתק את הקישור שבסוגריים המרובעים שאחרי שם המודעה, בדיוק כפי שהוא, בלי להוסיף דומיין; בשדה site כתוב agora או lemesira לפי האתר שממנו המודעה; בשדה match כתוב גבוהה, בינונית או נמוכה; בשדה city כתוב את היישוב שמופיע אחרי המודעה. תוכן אגורה: \"},{{if(3.inspiration_image_url; 51.value; emptystring)}}{\"text\":\"{{escapeJSON(substring(7.json; indexOf(7.json; \"objectsTable\"); 25000))}}\"},{\"text\":\" --- תוכן למסירה: \"},{\"text\":\"{{escapeJSON(substring(14.json; 0; 25000))}}\"}]}],\"generationConfig\":{\"maxOutputTokens\":4096,\"responseMimeType\":\"application/json\",\"responseSchema\":{\"type\":\"OBJECT\",\"properties\":{\"items\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"title\":{\"type\":\"STRING\"},\"site\":{\"type\":\"STRING\",\"enum\":[\"agora\",\"lemesira\"]},\"city\":{\"type\":\"STRING\"},\"match\":{\"type\":\"STRING\",\"enum\":[\"גבוהה\",\"בינונית\",\"נמוכה\"]},\"link\":{\"type\":\"STRING\"}},\"required\":[\"title\",\"site\",\"city\",\"match\",\"link\"]}}},\"required\":[\"items\"]}}}",
+                "jsonStringBodyContent": "{\"contents\":[{\"parts\":[{\"text\":\"המשתמש מחפש רהיט מסוג: {{escapeJSON(3.furniture_type)}} באזור/עיר: {{escapeJSON(3.city)}}. לפניך תוכן מדף החיפוש של אגורה בלבד (ואם המשתמש העלה תמונת השראה, היא מצורפת). משימתך: 1. עבור על רשימת המודעות בתוכן. כל מודעה מופיעה כשם המודעה ואחריו הקישור שלה בסוגריים מרובעים, ואחריה שם היישוב. 2. בחר מודעות שהרהיט בהן הוא מהסוג המבוקש או סוג קרוב לו (כולל הטיות ומילים נרדפות, למשל עבור 'שידה / קומודה' גם 'שידת קומודה', 'שידת מגירות', 'שידה'). אל תבחר רהיט מסוג אחר לגמרי. 3. אם צורפה תמונה, דרג את ההתאמה לפי הדמיון לתמונה (סגנון, חומר, צבע). אם לא צורפה תמונה, דרג לפי מידת ההתאמה של שם המודעה לסוג הרהיט. 4. תן עדיפות למודעות בעיר {{escapeJSON(3.city)}} ובסביבתה, ואם אין מספיק השלם ממקומות אחרים. 5. החזר עד 8 מודעות. אם יש בתוכן לפחות מודעה אחת מהסוג המבוקש, חובה להחזיר אותה. החזר items ריק רק אם אין אף מודעה מהסוג הזה. 6. בשדה link העתק את הקישור שבסוגריים המרובעים שאחרי שם המודעה, בדיוק כפי שהוא, בלי להוסיף דומיין; בשדה site כתוב agora; בשדה match כתוב גבוהה, בינונית או נמוכה; בשדה city כתוב את היישוב שמופיע אחרי המודעה. תוכן אגורה: \"},{{if(3.inspiration_image_url; 51.value; emptystring)}}{\"text\":\"{{escapeJSON(7.json)}}\"}]}],\"generationConfig\":{\"maxOutputTokens\":4096,\"responseMimeType\":\"application/json\",\"responseSchema\":{\"type\":\"OBJECT\",\"properties\":{\"items\":{\"type\":\"ARRAY\",\"items\":{\"type\":\"OBJECT\",\"properties\":{\"title\":{\"type\":\"STRING\"},\"site\":{\"type\":\"STRING\",\"enum\":[\"agora\",\"lemesira\"]},\"city\":{\"type\":\"STRING\"},\"match\":{\"type\":\"STRING\",\"enum\":[\"גבוהה\",\"בינונית\",\"נמוכה\"]},\"link\":{\"type\":\"STRING\"}},\"required\":[\"title\",\"site\",\"city\",\"match\",\"link\"]}}},\"required\":[\"items\"]}}}",
                 "requestCompressedContent": true
             },
             "metadata": {
                 "designer": {
-                    "x": 2700,
+                    "x": 2100,
                     "y": 150,
                     "name": "Gemini - התאמת מודעות"
                 }
@@ -236,7 +194,7 @@
             },
             "metadata": {
                 "designer": {
-                    "x": 3000,
+                    "x": 2400,
                     "y": 150
                 }
             }
@@ -253,7 +211,7 @@
             },
             "metadata": {
                 "designer": {
-                    "x": 3300,
+                    "x": 2700,
                     "y": 150
                 }
             }
@@ -265,7 +223,7 @@
             "mapper": null,
             "metadata": {
                 "designer": {
-                    "x": 3600,
+                    "x": 3000,
                     "y": 150,
                     "name": "נמצאו מודעות?"
                 }
@@ -295,7 +253,7 @@
                             },
                             "metadata": {
                                 "designer": {
-                                    "x": 3900,
+                                    "x": 3300,
                                     "y": 0
                                 }
                             }
@@ -361,7 +319,7 @@
                             },
                             "metadata": {
                                 "designer": {
-                                    "x": 4200,
+                                    "x": 3600,
                                     "y": 0
                                 }
                             }
@@ -380,7 +338,7 @@
                             },
                             "metadata": {
                                 "designer": {
-                                    "x": 4500,
+                                    "x": 3900,
                                     "y": 0,
                                     "name": "איסוף המודעות למערך JSON"
                                 }
@@ -430,7 +388,7 @@
                             },
                             "metadata": {
                                 "designer": {
-                                    "x": 4820,
+                                    "x": 4200,
                                     "y": 0,
                                     "name": "שליחת ההתאמות לאתר RoomFit"
                                 }
@@ -485,7 +443,7 @@
                             },
                             "metadata": {
                                 "designer": {
-                                    "x": 3900,
+                                    "x": 3300,
                                     "y": 300,
                                     "name": "דיווח לאתר: לא נמצאו מודעות"
                                 }
