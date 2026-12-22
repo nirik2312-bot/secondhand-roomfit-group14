@@ -296,7 +296,7 @@ def get_daily_image_usage(
     with get_conn(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT provider_used, cache_hit, status, details, created_at
+            SELECT id, provider_used, cache_hit, status, details, created_at
             FROM pipeline_audit_log
             WHERE process_name = 'Process3_RoomStaging'
               AND status IN ('SUCCESS', 'QUOTA_EXHAUSTED')
@@ -310,25 +310,37 @@ def get_daily_image_usage(
     primary_used = 0
     fallback_used = 0
     cache_hits_saved = 0
-    cloudflare_exhausted = False
+    latest_cf_exhausted_key: Optional[tuple[datetime, int]] = None
+    latest_cf_success_key: Optional[tuple[datetime, int]] = None
+    now_utc = datetime.now(timezone.utc)
     for r in rows:
         raw_ts = (r["created_at"] or "").strip()
+        row_id = int(r["id"] or 0)
+        row_dt_utc: Optional[datetime] = None
         try:
             dt = datetime.fromisoformat(raw_ts)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=_ISRAEL_TZ)
-            row_utc_day = dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            row_dt_utc = dt.astimezone(timezone.utc)
+            row_utc_day = row_dt_utc.strftime("%Y-%m-%d")
         except Exception:
             row_utc_day = raw_ts[:10]
         if row_utc_day != day_key:
             continue
         if (r["status"] or "") == "QUOTA_EXHAUSTED":
             if (r["provider_used"] or "") == "cloudflare_quota_sync":
-                cloudflare_exhausted = True
+                if row_dt_utc is not None:
+                    cand = (row_dt_utc, row_id)
+                    if latest_cf_exhausted_key is None or cand > latest_cf_exhausted_key:
+                        latest_cf_exhausted_key = cand
             continue
         if int(r["cache_hit"] or 0) == 1:
             cache_hits_saved += 1
         else:
+            if row_dt_utc is not None:
+                cand_s = (row_dt_utc, row_id)
+                if latest_cf_success_key is None or cand_s > latest_cf_success_key:
+                    latest_cf_success_key = cand_s
             det = r["details"] or ""
             pm = re.search(r"p_calls=(\d+)", det)
             fm = re.search(r"fb_calls=(\d+)", det)
@@ -346,6 +358,14 @@ def get_daily_image_usage(
                 primary_used += 2
             else:
                 primary_used += 1
+
+    # Smart 15-minute cooldown on real Cloudflare 429 exhaustion so the app self-heals automatically
+    # as soon as Cloudflare's rolling/daily window resets (instead of deadlocking all day!).
+    cloudflare_exhausted = bool(
+        latest_cf_exhausted_key is not None
+        and (latest_cf_success_key is None or latest_cf_exhausted_key > latest_cf_success_key)
+        and (now_utc - latest_cf_exhausted_key[0]).total_seconds() < 900
+    )
 
     total_used = primary_used + fallback_used
     return {

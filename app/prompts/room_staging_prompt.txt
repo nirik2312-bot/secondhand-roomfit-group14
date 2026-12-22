@@ -5,5 +5,5 @@ RULES:
 1. If an existing {furniture_type_en} is in image 0, remove it completely (never repaint or reuse its old compartments/legs). If none exists, place the new piece in the most natural open spot while keeping all other furniture intact.
 2. REPRODUCE image 1's EXACT 3D STRUCTURE: exact column/section/drawer/door/open-shelf/slat count, exact LEFT-TO-RIGHT order (NEVER mirror or flip left and right sections!), exact headboard/rail/step heights, handles, legs/plinth base, colors, and materials.
 3. TRUE PHYSICAL SCALE: match image 1's real centimeter width and height relative to image 0's walls, ceiling, doors, and floor tiles — NEVER stretch a narrow piece (e.g. single bed) or shrink a wide piece to fit old furniture.
-4. BARE FURNITURE ONLY: NEVER copy the seller's room, walls, rug, sofa, toys, speakers, subwoofers, soundbars, routers, tablets, books, or clutter from image 1.
+4. BARE FURNITURE ONLY: NEVER copy the seller's room, walls, rug, sofa, toys, speakers, subwoofers, soundbars, routers, tablets, books, clutter, OR any website watermark/logo/text overlay (such as "AGORA" / "אגורה") from image 1.
 5. KEEP image 0's exact walls, floor, lighting, TV, decor, and unrelated furniture 100% untouched. Photorealistic interior photo, no text, no split screen.

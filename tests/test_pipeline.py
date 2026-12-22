@@ -2013,6 +2013,49 @@ def test_refcounted_dual_worker_running_state_and_run_daily_make_trigger(isolate
     assert dispatched_payloads[0]["json"]["trigger_source"] == "manual_recheck"
 
 
+def test_cloudflare_quota_sync_self_heals_after_cooldown_window(isolated_env):
+    """A real Cloudflare 429 sync locks locally for 15 minutes, then auto-recovers once the cooldown window elapses."""
+    from datetime import datetime, timedelta, timezone
+
+    # Insert an aged cloudflare_quota_sync event from 20 minutes ago (same UTC day if possible, else fresh test)
+    now_utc = datetime.now(timezone.utc)
+    if now_utc.hour == 0 and now_utc.minute < 25:
+        pytest.skip("Near UTC midnight boundary")
+    aged_iso = (now_utc - timedelta(minutes=20)).isoformat(timespec="seconds")
+    with db.get_conn(isolated_env["db"]) as conn:
+        conn.execute(
+            """
+            INSERT INTO pipeline_audit_log (
+                run_id, search_id, process_name, trigger_source, status,
+                provider_used, cache_hit, retries_used, items_in, items_approved,
+                items_quarantined, duration_ms, details, created_at
+            ) VALUES ('CF-AGED', 1, 'Process3_RoomStaging', 'ui_button_click', 'QUOTA_EXHAUSTED',
+                      'cloudflare_quota_sync', 0, 0, 0, 0, 0, 100, 'old 429', ?)
+            """,
+            (aged_iso,),
+        )
+    usage = db.get_daily_image_usage(db_path=isolated_env["db"])
+    assert usage["cloudflare_exhausted"] is False
+
+    # Recent sync (1 minute ago) MUST still lock locally
+    recent_iso = (now_utc - timedelta(minutes=1)).isoformat(timespec="seconds")
+    with db.get_conn(isolated_env["db"]) as conn:
+        conn.execute(
+            """
+            INSERT INTO pipeline_audit_log (
+                run_id, search_id, process_name, trigger_source, status,
+                provider_used, cache_hit, retries_used, items_in, items_approved,
+                items_quarantined, duration_ms, details, created_at
+            ) VALUES ('CF-NEW', 1, 'Process3_RoomStaging', 'ui_button_click', 'QUOTA_EXHAUSTED',
+                      'cloudflare_quota_sync', 0, 0, 0, 0, 0, 100, 'fresh 429', ?)
+            """,
+            (recent_iso,),
+        )
+    usage2 = db.get_daily_image_usage(db_path=isolated_env["db"])
+    assert usage2["cloudflare_exhausted"] is True
+
+
+
 
 
 
