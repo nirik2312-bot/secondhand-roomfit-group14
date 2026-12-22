@@ -2151,6 +2151,46 @@ def test_process3_unrelated_furniture_altered_triggers_original_room_lock_retry(
     assert "white TV stand" in flux_calls[1]["prompt"]
 
 
+def test_clear_gallery_is_client_scoped_and_preserves_audit_and_other_users(isolated_env):
+    """POST /api/catalog/clear wipes only the caller's X-Client-Id gallery items, preserving other users and audit logs."""
+    client = TestClient(main.app)
+
+    sid_a = _seed_search(isolated_env["uploads"], isolated_env["db"])
+    sid_b = _seed_search(isolated_env["uploads"], isolated_env["db"])
+    with db.get_conn(isolated_env["db"]) as conn:
+        conn.execute("UPDATE search_requests SET client_id = 'user-A' WHERE id = ?", (sid_a,))
+        conn.execute("UPDATE search_requests SET client_id = 'user-B' WHERE id = ?", (sid_b,))
+        for sid, url_tok in ((sid_a, "clr-a-1"), (sid_a, "clr-a-2"), (sid_b, "clr-b-1")):
+            conn.execute(
+                """
+                INSERT INTO catalog_items (
+                    search_id, source_site, title, city, listing_url, url_hash,
+                    image_url, description, visual_spec_en, dimensions_text, item_condition, size_class,
+                    distance_km, estimated_delivery_ils, total_cost_ils, fit_score, created_at
+                ) VALUES (?, 'למסירה', 'שידה לבדיקה', 'באר שבע',
+                          ?, ?, '/media/uploads/x.png', 'תיאור', 'wood dresser',
+                          '120x45x80 ס"מ', 'כמו חדש', 'בינוני', 5.0, 100, 100, 88, ?)
+                """,
+                (sid, f"https://www.lemesira.co.il/items/{url_tok}", f"h-{url_tok}", db.utc_now_iso()),
+            )
+
+    # Missing X-Client-Id must be rejected
+    r_no_cid = client.post("/api/catalog/clear")
+    assert r_no_cid.status_code == 400
+
+    # User A clears their gallery -> removes only User A's 2 items
+    r_clr = client.post("/api/catalog/clear", headers={"X-Client-Id": "user-A"})
+    assert r_clr.status_code == 200
+    assert r_clr.json()["deleted_count"] == 2
+
+    assert len(client.get("/api/catalog", headers={"X-Client-Id": "user-A"}).json()) == 0
+    assert len(client.get("/api/catalog", headers={"X-Client-Id": "user-B"}).json()) == 1
+
+    # Audit log must remain intact and record the clear event
+    logs = client.get("/api/logs").json()
+    assert any(l.get("process_name") == "GalleryManager" and l.get("status") == "CLEARED" for l in logs)
+
+
 
 
 

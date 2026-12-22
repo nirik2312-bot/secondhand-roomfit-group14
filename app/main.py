@@ -1072,6 +1072,47 @@ def get_catalog(
     )
 
 
+@app.post("/api/catalog/clear")
+def clear_catalog(
+    search_id: Optional[int] = Query(default=None),
+    x_client_id: Optional[str] = Header(default=None),
+) -> dict[str, Any]:
+    """Clears gallery items & stagings strictly for the caller's X-Client-Id (preserves other users & audit logs)."""
+    cid = (x_client_id or "").strip()
+    if not cid:
+        raise HTTPException(status_code=400, detail="מזהה מכשיר חסר – לא ניתן לנקות גלריה.")
+    with get_conn() as conn:
+        if search_id is not None:
+            cur = conn.execute(
+                """
+                DELETE FROM catalog_items
+                WHERE search_id = ?
+                  AND search_id IN (SELECT id FROM search_requests WHERE client_id = ?)
+                """,
+                (search_id, cid),
+            )
+        else:
+            cur = conn.execute(
+                """
+                DELETE FROM catalog_items
+                WHERE search_id IN (SELECT id FROM search_requests WHERE client_id = ?)
+                """,
+                (cid,),
+            )
+        deleted_count = int(cur.rowcount or 0)
+    log_audit(
+        run_id=f"CLR-{uuid.uuid4().hex[:6]}",
+        search_id=search_id,
+        process_name="GalleryManager",
+        trigger_source="ui_clear_gallery",
+        status="CLEARED",
+        items_in=deleted_count,
+        details=f"cleared={deleted_count}, scope={'search_' + str(search_id) if search_id is not None else 'all_client_items'}",
+    )
+    backup_db_to_cloud()
+    return {"ok": True, "deleted_count": deleted_count, "search_id": search_id}
+
+
 @app.post("/api/stage-item")
 def api_stage_item(
     req: StageItemRequest,

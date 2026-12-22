@@ -749,30 +749,35 @@ async function loadSearches() {
 
   const filterSel = $("filterSearchId");
   const prevVal = filterSel.value;
+  const filterRows = rows.filter((s) => s.items_count > 0 || s.status === "Active");
   filterSel.innerHTML =
     `<option value="">כל הבקשות</option>` +
-    rows
+    filterRows
       .map(
         (s) =>
           `<option value="${s.id}">#${s.id} – ${escapeHtml(s.furniture_type)} (${escapeHtml(s.city)}) [${s.items_count}]</option>`
       )
       .join("");
-  if (prevVal) filterSel.value = prevVal;
+  if (prevVal && filterRows.some((s) => String(s.id) === String(prevVal))) {
+    filterSel.value = prevVal;
+  } else {
+    filterSel.value = "";
+  }
 
   const list = $("searchesList");
-  if (!rows.length) {
-    list.innerHTML = `<div class="empty-state" style="margin-top:16px;">עדיין אין בקשות חיפוש. מלאו את הטופס למעלה כדי להתחיל.</div>`;
+  const activeRows = rows.filter((s) => s.status === "Active");
+  if (!activeRows.length) {
+    list.innerHTML = `<div class="empty-state" style="margin-top:16px;">אין כרגע מעקבים יומיים פעילים. מלאו את הטופס למעלה כדי להתחיל מעקב יומי ב-20:00.</div>`;
     return;
   }
 
-  list.innerHTML = rows
+  list.innerHTML = activeRows
     .map((s) => {
-      const isActive = s.status === "Active";
       return `
         <div class="search-row">
           <div>
             <span class="search-row-title">#${s.id} – ${escapeHtml(s.furniture_type)} ב-${escapeHtml(s.city)}</span>
-            <span class="status-chip ${isActive ? "chip-active" : "chip-closed"}">${isActive ? "מעקב יומי פעיל" : "סגור"}</span>
+            <span class="status-chip chip-active">מעקב יומי פעיל</span>
             <div class="section-sub-sm" style="margin-top:4px;">
               נמצאו <strong class="num">${s.items_count}</strong> פריטים מתאימים · נפתח: <span class="num" dir="ltr">${escapeHtml(formatHeDate(s.created_at))}</span>
               ${s.last_run_at ? ` · בדיקה אחרונה: <span class="num" dir="ltr">${escapeHtml(formatHeDate(s.last_run_at))}</span>` : ""}
@@ -780,12 +785,8 @@ async function loadSearches() {
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="btn btn-soft btn-sm" onclick="openSearchCatalog(${s.id})">צפה בגלריה</button>
-            ${
-              isActive
-                ? `<button class="btn btn-soft btn-sm" id="dailyBtn-${s.id}" onclick="runDailyNow(${s.id})">בדוק שוב עכשיו</button>
-                   <button class="btn btn-danger-soft btn-sm" onclick="closeSearchWatch(${s.id})">מצאתי – עצור מעקב</button>`
-                : ""
-            }
+            <button class="btn btn-soft btn-sm" id="dailyBtn-${s.id}" onclick="runDailyNow(${s.id})">בדוק שוב עכשיו</button>
+            <button class="btn btn-danger-soft btn-sm" onclick="closeSearchWatch(${s.id})">מצאתי – עצור מעקב</button>
           </div>
         </div>
       `;
@@ -1801,6 +1802,49 @@ document.addEventListener("DOMContentLoaded", async () => {
     const qp = new URLSearchParams({ client_id: getClientId() });
     if (sid) qp.set("search_id", sid);
     window.location.href = `/api/export/catalog.csv?${qp.toString()}`;
+  });
+
+  $("clearGalleryBtn")?.addEventListener("click", async () => {
+    const sid = $("filterSearchId").value;
+    const promptMsg = sid
+      ? `לנקות מהגלריה את כל הפריטים וההדמיות של בקשה #${sid}?`
+      : "לנקות את כל הפריטים וההדמיות מהגלריה שלך? פעולה זו תרוקן את הגלריה.";
+    if (!window.confirm(promptMsg)) return;
+    const btn = $("clearGalleryBtn");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "מנקה...";
+    }
+    try {
+      const qs = sid ? `?search_id=${encodeURIComponent(sid)}` : "";
+      const res = await apiFetch(`/api/catalog/clear${qs}`, { method: "POST" });
+      const data = await safeJson(res);
+      if (sid) {
+        $("filterSearchId").value = "";
+      } else {
+        state.favorites = new Set();
+        try {
+          localStorage.removeItem(FAVORITES_STORAGE_KEY);
+        } catch {
+          // ignore storage errors
+        }
+      }
+      await loadSearches();
+      await loadCatalog();
+      if (state.activeTab === "audit") await loadAuditAndQuarantine();
+      showToast(
+        data.deleted_count > 0
+          ? `הגלריה נוקתה (${data.deleted_count} פריטים הוסרו).`
+          : "הגלריה כבר הייתה ריקה."
+      );
+    } catch (err) {
+      showToast(friendlyErrorMessage(err, "לא הצלחנו לנקות את הגלריה כרגע – נסו שוב."), "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "ניקוי גלריה";
+      }
+    }
   });
 
   $("searchForm").addEventListener("submit", async (e) => {
