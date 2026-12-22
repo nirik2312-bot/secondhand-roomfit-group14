@@ -12,7 +12,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlparse, urlunparse
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -227,10 +227,33 @@ class ExtractedAttributesGate(BaseModel):
             return ""
         return s
 
-    @field_validator("short_summary_he", "visual_spec_en", mode="before")
+    @field_validator("short_summary_he", mode="before")
     @classmethod
-    def clean_summary(cls, v: Any) -> str:
-        return str(v or "").strip()[:240]
+    def clean_summary_he(cls, v: Any) -> str:
+        s = str(v or "").strip()
+        if not s:
+            return ""
+        # Strip any stray Arabic/Cyrillic/CJK script bleed occasionally emitted inside Hebrew words by Flash-Lite
+        if re.search(r"[\u0600-\u06FF\u0400-\u04FF\u4E00-\u9FFF]", s):
+            # Repair common Arabic-in-Hebrew character bleed in furniture words, otherwise strip foreign chars
+            s = re.sub(r"מג[\u0600-\u06FF]+(?:ות)?", "מגירות", s)
+            s = re.sub(r"[\u0600-\u06FF\u0400-\u04FF\u4E00-\u9FFF]+", "", s)
+            s = " ".join(s.split())
+        if len(s) > 230:
+            cut = s[:230]
+            sp = cut.rfind(" ")
+            s = cut[:sp].rstrip(",.;:-– ") if sp > 120 else cut
+        return s
+
+    @field_validator("visual_spec_en", mode="before")
+    @classmethod
+    def clean_visual_spec_en(cls, v: Any) -> str:
+        s = " ".join(str(v or "").split()).strip()
+        if len(s) > 255:
+            cut = s[:255]
+            sp = cut.rfind(" ")
+            s = cut[:sp].rstrip(",;:- ") if sp > 140 else cut
+        return s
 
 
 # Deterministic physical sanity bounds (min_cm, max_cm) for ANY single dimension axis per furniture category.
@@ -486,7 +509,11 @@ def is_allowed_listing_url(url: str) -> bool:
 
 
 def canonicalize_listing_url(url: str) -> str:
-    """Normalizes scheme, lowercase host, trailing slash, removes #fragment & tracking params before SHA-256 dedup."""
+    """
+    Normalizes scheme, host (stripping www. on known listing domains), case-insensitive Agora paths,
+    percent-encoding consistency on Hebrew Lemesira paths, trailing slash, #fragment & tracking params
+    before SHA-256 deduplication so Make (UPPERCASE Agora / raw Hebrew) and local scans NEVER duplicate.
+    """
     u = (url or "").strip()
     if not u:
         return ""
@@ -494,8 +521,14 @@ def canonicalize_listing_url(url: str) -> str:
         p = urlparse(u)
         if p.scheme.lower() in ("http", "https") and p.hostname:
             host = p.hostname.lower().rstrip(".")
+            if host in ("www.agora.co.il", "www.lemesira.co.il", "www.lamesira.co.il"):
+                host = host[4:]
             netloc = f"{host}:{p.port}" if p.port and p.port not in (80, 443) else host
-            path = p.path.rstrip("/") or ""
+            raw_path = p.path.rstrip("/") or ""
+            if host == "agora.co.il":
+                path = unquote(raw_path).lower()
+            else:
+                path = quote(unquote(raw_path), safe="/:@!$&'()*+,;=-._~")
             filtered_q = [
                 (k, v)
                 for k, v in parse_qsl(p.query, keep_blank_values=False)
@@ -508,6 +541,45 @@ def canonicalize_listing_url(url: str) -> str:
     if u.lower().startswith("http://"):
         u = "https://" + u[7:]
     return u.rstrip("/")
+
+
+def normalize_display_listing_url(url: str) -> str:
+    """Normalizes uppercase Agora /CACHE/YYYY-MM/<id>_O.ASP URLs from Make HTMLToText to clean lowercase."""
+    u = (url or "").strip()
+    if "agora.co.il/cache/" in u.lower():
+        u = re.sub(
+            r"(agora\.co\.il)/cache/(\d{4}-\d{2})/(\d+)_o\.asp",
+            lambda m: f"{m.group(1).lower()}/cache/{m.group(2)}/{m.group(3)}_o.asp",
+            u,
+            flags=re.IGNORECASE,
+        )
+    return u
+
+
+WANTED_OR_NON_FURNITURE_PHRASES = (
+    "מחפש ",
+    "מחפשת ",
+    "דרוש ",
+    "דרושה ",
+    "זקוק ",
+    "זקוקה ",
+    "כיסוי ל",
+    "כיסויים ל",
+    "חלקי חילוף",
+    "שידת החתלה",
+    "משטח החתלה",
+    "כיסא תינוק",
+    "כסא תינוק",
+    "כיסא בטיחות",
+    "סלקל",
+    "עגלת תינוק",
+)
+
+
+def is_wanted_or_excluded_listing(title: str) -> bool:
+    """Deterministic Gate 2C: blocks Wanted ads & non-furniture/baby-gear items sent by Make at 0 AI cost."""
+    norm = f" {re.sub(r'[\u05be\u2013/+\-]+', ' ', (title or '').strip())} "
+    return any(tok in norm for tok in WANTED_OR_NON_FURNITURE_PHRASES)
 
 
 def fetch_listing_page_details(
@@ -692,11 +764,19 @@ def verify_image_url_reachable(
             if "cdn.agora.co.il/deals_images/" in image_url.lower() and resp.status_code in (403, 429, 503):
                 return True, "AGORA_CDN_PASSTHROUGH", image_url
             return False, f"IMAGE_HTTP_{resp.status_code}", ""
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        # Critical Agora CDN guard: missing deal photos return HTTP 200 with a 30KB text/html error page!
+        if any(bad_ct in ctype for bad_ct in ("text/html", "application/json", "text/plain", "image/svg", "application/xml")):
+            return False, "IMAGE_NOT_IMAGE_HTML", ""
         raw = resp.content
         if not raw or len(raw) < 2_000:
             return False, f"IMAGE_TOO_SMALL:{len(raw)}B", ""
         if len(raw) > 12 * 1024 * 1024:
             return False, f"IMAGE_TOO_LARGE:{len(raw)}B", ""
+        # Double-check magic bytes against HTML documents masquerading with empty Content-Type
+        head_sniff = raw[:64].lstrip().lower()
+        if head_sniff.startswith((b"<!doctype", b"<html", b"<head", b"<body", b"<?xml", b"{")):
+            return False, "IMAGE_NOT_IMAGE_HTML", ""
         with Image.open(BytesIO(raw)) as img:
             rgb = ImageOps.exif_transpose(img).convert("RGB")
             try:
@@ -711,10 +791,13 @@ def verify_image_url_reachable(
         else:
             public_img_url = f"/media/uploads/{fname}"
         return True, "OK", public_img_url
-    except Exception as exc:
+    except requests.RequestException as exc:
         if "cdn.agora.co.il/deals_images/" in image_url.lower():
             return True, "AGORA_CDN_PASSTHROUGH", image_url
         return False, f"IMAGE_FETCH_ERROR:{exc}", ""
+    except Exception as exc:
+        # NEVER passthrough Pillow decode errors on HTTP 200 responses (prevents broken HTML/corrupt images!)
+        return False, f"IMAGE_DECODE_ERROR:{exc}", ""
 
 
 def _deterministic_heuristic_extract(title: str, description: str, furniture_type: str) -> dict[str, Any]:
@@ -931,15 +1014,15 @@ def extract_attributes_with_gemini(
 
     prompt = (
         "חלץ ממודעת רהיט יד שנייה את השדות הבאים כ-JSON תקני בלבד:\n"
-        '- "item_condition": אחד מהערכים המדויקים בלבד: "כמו חדש", "טוב", "דורש תיקון", "לא צוין"\n'
+        '- "item_condition": אחד מהערכים המדויקים בלבד: "כמו חדש", "טוב", "דורש תיקון", "לא צוין" (אם אין תיאור טקסטואלי, הערך את המצב החזותי הסביר מהתמונה אם הוא נראה ברור – שלם ונקי = "טוב" או "כמו חדש", שבור/קרוע = "דורש תיקון")\n'
         '- "size_class": אחד מהערכים המדויקים בלבד: "קטן", "בינוני", "גדול"\n'
         '- "floor_no_elevator": true או false\n'
         '- "neighborhood": שם השכונה אם מוזכר, אחרת מחרוזת ריקה\n'
         '- "dimensions_text": כל המידות שמופיעות במפורש בטקסט או בתמונות המודעה, מסודרות בצורה נקייה ואחידה (למשל "רוחב 143 · עומק 41 · גובה 64 ס\\"מ" או "רוחב 103 · גובה 69 ס\\"מ"). אם המידות כתובות בצורה מבולגנת כמו 69*103 סדר אותן נקי; אל תשמיט אף מידה! אם אין מידות מוצהרות במודעה החזר מחרוזת ריקה (אל תמציא כאן הערכה!)\n'
         '- "estimated_dimensions_cm": רק אם "dimensions_text" ריק וראית בבירור את הפריט בתמונת המודעה – שער את המידות החיצוניות הסבירות שלו בס"מ לפי עוגנים חזותיים בצילום (מרצפות 30–60 ס"מ, משקוף דלת ~200x80 ס"מ, שקע קיר, רהיטים סמוכים או מספר מושבים/דלתות/מגירות), בפורמט מדויק "רוחב X · עומק Y · גובה Z ס\\"מ" (או "רוחב X · גובה Y ס\\"מ" לתמונה/מראה/טלוויזיה). אם כבר יש מידות ב-"dimensions_text" או שלא ניתן להעריך מהתמונה – החזר מחרוזת ריקה\n'
         '- "pickup_details": פרטי איסוף חשובים אם מופיעים בטקסט או בתמונות (קומה, יש/ללא מעלית, נדרש/ללא פירוק) בפורמט קצר למשל "קומה 3 · יש מעלית · ללא פירוק"; אחרת מחרוזת ריקה\n'
-        '- "short_summary_he": תיאור נקי, מסודר ומועיל בעברית עד 210 תווים שמרכז את כל המידע החשוב מהטקסט ומהתמונות: מותג/דגם, מידות מסודרות, תכונות מיוחדות (לא חכמה / נפתחת למיטה / ארגז מצעים / מדפים), אביזרים נלווים (שלט, מתקן תלייה, מזרן) ופגמים אם יש. אל תכתוב משפטים ריקים כמו "למסירה בחינם בעיר X" או "פרטים נוספים בתמונות" – שלוף וכתוב את הפרטים עצמם!\n'
-        '- "visual_spec_en": concise 1-sentence ENGLISH structural description (max 220 chars) of the exact physical geometry seen in the listing photo going STRICTLY LEFT-TO-RIGHT: exact count and left-to-right order of columns/drawers/doors/open shelves/slats/seats, single/twin vs double/king bed size, exact headboard/rail height (low vs tall), hardware/handles, base/legs style, proportions (narrow/wide/low/tall), material, and colors (e.g. "wide white TV console with 2 stacked black drawers on left, center open shelf above black drawer, and 2 stacked black drawers on right, flush floor base"). Empty string if no photo.\n'
+        '- "short_summary_he": תיאור נקי, מסודר ומועיל בעברית תקנית בלבד (אותיות א-ת בלבד, לעולם אל תערבב אותיות בערבית או שגיאות כתיב!) עד 200 תווים שמרכז את כל המידע החשוב מהטקסט ומהתמונות: מותג/דגם, מידות מסודרות, תכונות מיוחדות (לא חכמה / נפתחת למיטה / ארגז מצעים / מדפים), אביזרים נלווים (שלט, מתקן תלייה, מזרן) ופגמים אם יש. אל תכתוב משפטים ריקים כמו "למסירה בחינם בעיר X" או "פרטים נוספים בתמונות" – שלוף וכתוב את הפרטים עצמם!\n'
+        '- "visual_spec_en": concise 1-sentence ENGLISH structural description (max 210 chars, complete sentence!) of the exact physical geometry seen in the listing photo going STRICTLY LEFT-TO-RIGHT: exact count and left-to-right order of columns/drawers/doors/open shelves/slats/seats, single/twin vs double/king bed size, exact headboard/rail height (low vs tall), hardware/handles, base/legs style, proportions (narrow/wide/low/tall), material, and colors (e.g. "wide white TV console with 2 stacked black drawers on left, center open shelf above black drawer, and 2 stacked black drawers on right, flush floor base"). Empty string if no photo.\n'
         f"{vision_instructions}\n"
         f"סוג מבוקש: {furniture_type}\n"
         f"כותרת: {title}\n"
@@ -1020,6 +1103,10 @@ def extract_attributes_with_gemini(
         parsed["_best_photo_url"] = loaded_extras[best_idx - 1][0]
     provider_tag = "gemini_vision" if (has_both_vision or has_item_only_vision) else "gemini_text"
     return parsed, provider_tag
+
+
+_INFLIGHT_ENRICH_LOCK = threading.Lock()
+_INFLIGHT_ENRICH_KEYS: set[tuple[int, str]] = set()
 
 
 def run_process2_enrich(
@@ -1159,6 +1246,8 @@ def run_process2_enrich(
         if not skip_network_fetch and work_pos >= 15:
             time.sleep(1.0)
 
+        inflight_key = (payload.search_id, url_hash)
+        acquired_inflight = False
         try:
             image_url = (m.image_url or "").strip()
             description = (m.description or "").strip()
@@ -1200,6 +1289,31 @@ def run_process2_enrich(
                 with state_lock:
                     quarantined_count += 1
                 return
+
+            # GATE 2C: Deterministic Wanted-Ad / Baby-Gear Exclusion Gate (blocks Make false positives at 0 AI cost)
+            if is_wanted_or_excluded_listing(m.title):
+                add_quarantine(
+                    search_id=payload.search_id,
+                    process_name="Process2_Enricher",
+                    source_site=m.source_site,
+                    listing_url=m.listing_url,
+                    title=m.title,
+                    rejection_reason="EXCLUDED_KEYWORD_OR_WANTED_AD",
+                    raw_payload=m.model_dump(),
+                    db_path=db_path,
+                )
+                with state_lock:
+                    quarantined_count += 1
+                return
+
+            # Dual-source concurrent guard: if Local & Make both enrich the exact same listing at the same second,
+            # skip redundant Gemini Vision call cleanly instead of double-burning API quota!
+            if db_path is None:
+                with _INFLIGHT_ENRICH_LOCK:
+                    if inflight_key in _INFLIGHT_ENRICH_KEYS:
+                        return
+                    _INFLIGHT_ENRICH_KEYS.add(inflight_key)
+                    acquired_inflight = True
 
             # GATE 3: Image URL Reachability & Local Disk Cache Gate (defer cloud upload until approved!)
             if skip_network_fetch:
@@ -1375,6 +1489,7 @@ def run_process2_enrich(
             elif "agora.co.il" in low_url:
                 eff_source_site = "אגורה"
 
+            clean_display_url = normalize_display_listing_url(m.listing_url)
             try:
                 with get_conn(db_path) as conn:
                     cur = conn.execute(
@@ -1395,7 +1510,7 @@ def run_process2_enrich(
                             m.title,
                             norm_city,
                             validated_attrs.neighborhood,
-                            m.listing_url,
+                            clean_display_url,
                             url_hash,
                             image_url,
                             description,
@@ -1452,6 +1567,9 @@ def run_process2_enrich(
             if should_checkpoint:
                 backup_db_to_cloud()
         finally:
+            if acquired_inflight:
+                with _INFLIGHT_ENRICH_LOCK:
+                    _INFLIGHT_ENRICH_KEYS.discard(inflight_key)
             with state_lock:
                 processed_count += 1
                 p_now = processed_count

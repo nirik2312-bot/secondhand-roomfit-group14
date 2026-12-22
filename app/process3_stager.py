@@ -207,8 +207,20 @@ def _read_image_source(image_ref: str) -> bytes:
         except ValueError as ve:
             if str(ve) == "BLOCKED_INTERNAL_MEDIA_HOST":
                 raise
-        resp = requests.get(ref, timeout=15)
+        resp = requests.get(
+            ref,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+                )
+            },
+            timeout=15,
+        )
         resp.raise_for_status()
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if any(bad in ctype for bad in ("text/html", "application/json", "text/plain", "image/svg")):
+            raise ValueError("REMOTE_IMAGE_NOT_IMAGE")
         if len(resp.content) > 15 * 1024 * 1024:
             raise ValueError("REMOTE_IMAGE_TOO_LARGE")
         return resp.content

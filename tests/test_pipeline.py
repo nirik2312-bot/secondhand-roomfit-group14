@@ -1830,6 +1830,190 @@ def test_agora_deterministic_cdn_image_derivation_and_empty_make_matches(isolate
     assert r_empty.json()["items_approved"] == 0
 
 
+def test_agora_html_200_missing_photo_rejected_and_process3_guard(isolated_env):
+    """Agora CDN returns HTTP 200 text/html for missing photos (e.g. 3229893.jpg) -> MUST be rejected (never AGORA_CDN_PASSTHROUGH)!"""
+
+    class _Html200Resp:
+        status_code = 200
+        url = "https://cdn.agora.co.il/deals_images/2026-12/3229893.jpg"
+        headers = {"Content-Type": "text/html; Charset=UTF-8"}
+        content = b"<!DOCTYPE html><html><head><title>Agora</title></head><body>Not found</body></html>"
+
+        def raise_for_status(self):
+            return None
+
+    with patch.object(process2_enricher, "_pooled_get", return_value=_Html200Resp()):
+        ok, reason, _ = process2_enricher.verify_image_url_reachable(
+            "https://cdn.agora.co.il/deals_images/2026-12/3229893.jpg"
+        )
+    assert ok is False
+    assert reason == "IMAGE_NOT_IMAGE_HTML"
+
+    # Even if Content-Type lies and claims image/jpeg, HTML magic bytes (>2KB) MUST be rejected!
+    class _SneakyHtml200Resp:
+        status_code = 200
+        url = "https://cdn.agora.co.il/deals_images/2026-12/3246751.jpg"
+        headers = {"Content-Type": "image/jpeg"}
+        content = b"   <html><body>Error 404 " + (b"x" * 3000) + b"</body></html>"
+
+    with patch.object(process2_enricher, "_pooled_get", return_value=_SneakyHtml200Resp()):
+        ok2, reason2, _ = process2_enricher.verify_image_url_reachable(
+            "https://cdn.agora.co.il/deals_images/2026-12/3246751.jpg"
+        )
+    assert ok2 is False
+    assert reason2 == "IMAGE_NOT_IMAGE_HTML"
+
+    # Process 3 _read_image_source MUST also refuse HTML 200 responses cleanly
+    with patch.object(process3_stager.requests, "get", return_value=_Html200Resp()):
+        with pytest.raises(ValueError, match="REMOTE_IMAGE_NOT_IMAGE"):
+            process3_stager._read_image_source("https://cdn.agora.co.il/deals_images/2026-12/3229893.jpg")
+
+
+def test_canonical_url_dedup_agora_case_and_lemesira_percent_encoding():
+    """Case-variant Agora /CACHE/..._O.ASP vs /cache/..._o.asp and encoded/raw Hebrew Lemesira URLs MUST share one SHA-256 hash."""
+    h_agora_upper = db.sha256_text(
+        process2_enricher.canonicalize_listing_url("https://www.agora.co.il/CACHE/2026-12/3246995_O.ASP")
+    )
+    h_agora_lower = db.sha256_text(
+        process2_enricher.canonicalize_listing_url("https://agora.co.il/cache/2026-12/3246995_o.asp/")
+    )
+    assert h_agora_upper == h_agora_lower
+
+    clean_display = process2_enricher.normalize_display_listing_url(
+        "https://www.agora.co.il/CACHE/2026-12/3246995_O.ASP"
+    )
+    assert clean_display == "https://www.agora.co.il/cache/2026-12/3246995_o.asp"
+
+    h_lem_raw = db.sha256_text(
+        process2_enricher.canonicalize_listing_url("https://lemesira.co.il/listings/שידה-יפה")
+    )
+    h_lem_enc = db.sha256_text(
+        process2_enricher.canonicalize_listing_url(
+            "https://www.lemesira.co.il/listings/%D7%A9%D7%99%D7%93%D7%94-%D7%99%D7%A4%D7%94/"
+        )
+    )
+    assert h_lem_raw == h_lem_enc
+
+
+def test_gate2c_wanted_filter_and_arabic_bleed_sanitizer(isolated_env):
+    """Gate 2C blocks Wanted ads & baby gear at 0 AI cost; sanitizer removes Gemini Arabic bleed & trims visual_spec cleanly."""
+    sid = _seed_search(isolated_env["uploads"], isolated_env["db"])
+    prod_img = isolated_env["uploads"] / "prod_agora_clean.png"
+    prod_img.write_bytes(_make_sample_image())
+
+    long_spec = (
+        "Dark oak wooden dresser with four horizontal drawers and slim matte black metal legs standing cleanly "
+        "on a light parquet floor with minimalist brass round knobs and smooth beveled edges throughout the entire cabinet frame"
+    )
+    assert len(long_spec) > 210
+
+    payload = process2_enricher.RawMatchesWebhookPayload(
+        search_id=sid,
+        trigger_source="make_webhook",
+        matches=[
+            # 1. Wanted ad -> blocked by Gate 2C before Gemini!
+            process2_enricher.RawMatchInput(
+                source_site="אגורה",
+                title="מחפש ספה תלת מושבית לבית",
+                raw_city="באר שבע",
+                listing_url="https://www.agora.co.il/CACHE/2026-12/9990001_O.ASP",
+                image_url="/media/uploads/prod_agora_clean.png",
+                description="",
+            ),
+            # 2. Baby gear -> blocked by Gate 2C before Gemini!
+            process2_enricher.RawMatchInput(
+                source_site="אגורה",
+                title="כיסא תינוק לאוכל כמו חדש",
+                raw_city="באר שבע",
+                listing_url="https://www.agora.co.il/CACHE/2026-12/9990002_O.ASP",
+                image_url="/media/uploads/prod_agora_clean.png",
+                description="",
+            ),
+            # 3. Valid Agora item whose Gemini output has Arabic-script bleed + overlong visual_spec_en
+            process2_enricher.RawMatchInput(
+                source_site="אגורה",
+                title="ספה מעץ מלא",
+                raw_city="באר שבע",
+                listing_url="https://www.agora.co.il/CACHE/2026-12/9990003_O.ASP",
+                image_url="/media/uploads/prod_agora_clean.png",
+                description="",
+            ),
+        ],
+    )
+
+    with patch.object(
+        process2_enricher,
+        "extract_attributes_with_gemini",
+        return_value=(
+            {
+                "item_condition": "טוב",
+                "size_class": "בינוני",
+                "floor_no_elevator": False,
+                "neighborhood": "",
+                "short_summary_he": "ספה עם 4 מגيرات ומסגרת עץ מלאה",
+                "visual_spec_en": long_spec,
+                "category_match": True,
+            },
+            "gemini_vision",
+        ),
+    ) as mock_gem:
+        res = process2_enricher.run_process2_enrich(payload, db_path=isolated_env["db"], skip_network_fetch=True)
+
+    assert mock_gem.call_count == 1  # Wanted & baby gear blocked at 0 AI cost!
+    assert res["items_approved"] == 1
+    assert res["items_quarantined"] == 2
+    with db.get_conn(isolated_env["db"]) as conn:
+        row = dict(conn.execute("SELECT * FROM catalog_items WHERE id = ?", (res["approved_items"][0]["id"],)).fetchone())
+    assert "מגירות" in row["short_summary_he"]
+    assert not any("\u0600" <= ch <= "\u06FF" for ch in row["short_summary_he"])
+    assert row["listing_url"] == "https://www.agora.co.il/cache/2026-12/9990003_o.asp"
+    assert not row["visual_spec_en"].endswith(" ")
+    assert len(row["visual_spec_en"]) <= 255
+
+
+def test_refcounted_dual_worker_running_state_and_run_daily_make_trigger(isolated_env, monkeypatch):
+    """Refcounted running state prevents premature scan_state=done between Local+Make, and run-daily also dispatches Make."""
+    test_sid = 777123
+    main._mark_search_started(test_sid)  # Local worker
+    main._mark_search_started(test_sid)  # Make orchestrator
+    assert main._is_search_running(test_sid) is True
+    main._mark_search_finished(test_sid)  # Local finishes first
+    assert main._is_search_running(test_sid) is True  # Still running while Make is active!
+    main._mark_search_finished(test_sid)  # Make finishes
+    assert main._is_search_running(test_sid) is False
+    main._mark_search_finished(test_sid)  # Idempotent floor at 0
+    assert main._is_search_running(test_sid) is False
+
+    # Verify POST /api/searches/{sid}/run-daily dispatches Make webhook when MAKE_WEBHOOK_URL is configured
+    client = TestClient(main.app)
+    sid = _seed_search(isolated_env["uploads"], isolated_env["db"])
+    monkeypatch.setenv("MAKE_WEBHOOK_URL", "https://hook.eu1.make.com/fake-daily-hook")
+
+    dispatched_payloads: list[dict] = []
+
+    class _Fake200:
+        status_code = 200
+        text = "Accepted"
+
+    def _capture_post(url, json=None, headers=None, timeout=None):
+        dispatched_payloads.append({"url": url, "json": json, "headers": headers})
+        return _Fake200()
+
+    with (
+        patch.object(main, "run_local_live_scan", return_value=[]),
+        patch.object(main.requests, "post", side_effect=_capture_post),
+    ):
+        resp = client.post(f"/api/searches/{sid}/run-daily")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["make_dispatched"] is True
+    assert len(dispatched_payloads) == 1
+    assert dispatched_payloads[0]["json"]["search_id"] == sid
+    assert dispatched_payloads[0]["json"]["trigger_source"] == "manual_recheck"
+
+
+
 
 
 

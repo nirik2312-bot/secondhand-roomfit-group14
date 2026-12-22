@@ -396,10 +396,29 @@ def list_active_requests(
     return out
 
 
-_RUNNING_SEARCH_IDS: set[int] = set()
+_RUNNING_SEARCH_COUNTS: dict[int, int] = {}
 _MAKE_CALLBACK_SEEN_IDS: set[int] = set()
 _SEARCH_PROGRESS: dict[int, dict[str, int]] = {}
 _SEARCH_RUN_LOCK = threading.Lock()
+
+
+def _mark_search_started(search_id: int) -> None:
+    with _SEARCH_RUN_LOCK:
+        _RUNNING_SEARCH_COUNTS[search_id] = _RUNNING_SEARCH_COUNTS.get(search_id, 0) + 1
+
+
+def _mark_search_finished(search_id: int) -> None:
+    with _SEARCH_RUN_LOCK:
+        rem = _RUNNING_SEARCH_COUNTS.get(search_id, 0) - 1
+        if rem <= 0:
+            _RUNNING_SEARCH_COUNTS.pop(search_id, None)
+        else:
+            _RUNNING_SEARCH_COUNTS[search_id] = rem
+
+
+def _is_search_running(search_id: int) -> bool:
+    with _SEARCH_RUN_LOCK:
+        return _RUNNING_SEARCH_COUNTS.get(search_id, 0) > 0
 
 
 def _execute_local_search_job(
@@ -409,6 +428,7 @@ def _execute_local_search_job(
     run_id: str,
     *,
     is_async_full_scan: bool = False,
+    manage_running_flag: bool = True,
 ) -> Optional[dict[str, Any]]:
     """Runs Process 1 (full-site live scan) + Process 2 (Gemini Vision enrich) + Supabase backup safely."""
     t0 = time.perf_counter()
@@ -467,8 +487,9 @@ def _execute_local_search_job(
             details=str(exc)[:240],
         )
     finally:
+        if manage_running_flag:
+            _mark_search_finished(search_id)
         with _SEARCH_RUN_LOCK:
-            _RUNNING_SEARCH_IDS.discard(search_id)
             if len(_SEARCH_PROGRESS) > 100:
                 oldest = next(iter(_SEARCH_PROGRESS))
                 if oldest != search_id:
@@ -482,16 +503,21 @@ def _execute_make_with_safety_fallback(
     norm_city: str,
     run_id: str,
     make_dispatched: bool,
-    wait_seconds: float = 12.0,
+    max_total_wait_seconds: float = 38.0,
+    wait_seconds: Optional[float] = None,
 ) -> None:
     """
-    Dual-Source Make + Local Resilience Orchestrator:
-    - Daniel's Make Scenario scans Agora (and posts matches or [] to /api/webhook/raw-matches).
-    - Simultaneously runs our fast local scanner (fetching Lemesira listings live) so the user gets
-      BOTH Agora (from Make) AND Lemesira in one unified gallery without a 20s dead wait!
-    - If Make hasn't called back yet when local finishes with 0 items, waits briefly for Make's callback.
-    - Deterministic SHA-256 deduplication guarantees zero duplicate listings across both sources.
+    Dual-Source Make + Local Resilience Orchestrator (refcounted — zero race conditions!):
+    - Daniel's Make Scenario scans Agora and posts matches (or []) to /api/webhook/raw-matches.
+    - Simultaneously runs our fast local scanner (fetching Lemesira listings live) so BOTH
+      Agora (via Make) AND Lemesira stream into one unified gallery.
+    - Holds the active search refcount until BOTH local scan finishes AND Make calls back
+      (or max_total_wait_seconds elapses from search start), so the frontend NEVER prematurely
+      stops polling or flashes "no items found" while Make is still delivering Agora items!
     """
+    if wait_seconds is not None:
+        max_total_wait_seconds = wait_seconds
+    t_start = time.monotonic()
     try:
         _execute_local_search_job(
             search_id,
@@ -499,25 +525,19 @@ def _execute_make_with_safety_fallback(
             norm_city,
             run_id,
             is_async_full_scan=True,
+            manage_running_flag=False,
         )
-        if make_dispatched and wait_seconds > 0:
-            deadline = time.monotonic() + wait_seconds
+        if make_dispatched and max_total_wait_seconds > 0:
+            deadline = t_start + max_total_wait_seconds
             while time.monotonic() < deadline:
                 with _SEARCH_RUN_LOCK:
                     cb_seen = search_id in _MAKE_CALLBACK_SEEN_IDS
                 if cb_seen:
                     break
-                with get_conn() as conn:
-                    cnt = conn.execute(
-                        "SELECT COUNT(*) FROM catalog_items WHERE search_id = ?",
-                        (search_id,),
-                    ).fetchone()[0]
-                if int(cnt or 0) > 0:
-                    break
-                time.sleep(1.5)
+                time.sleep(1.0)
     finally:
+        _mark_search_finished(search_id)
         with _SEARCH_RUN_LOCK:
-            _RUNNING_SEARCH_IDS.discard(search_id)
             _MAKE_CALLBACK_SEEN_IDS.discard(search_id)
 
 
@@ -628,8 +648,8 @@ def create_search(
             )
         if async_mode:
             pipeline_mode = "local_async"
+            _mark_search_started(search_id)
             with _SEARCH_RUN_LOCK:
-                _RUNNING_SEARCH_IDS.add(search_id)
                 _SEARCH_PROGRESS[search_id] = {"total": 0, "processed": 0, "approved": 0}
             background_tasks.add_task(
                 _execute_make_with_safety_fallback,
@@ -653,8 +673,7 @@ def create_search(
         if async_mode:
             # Mobile-safe async path: return immediately so iOS/Android app-switching never kills the search
             pipeline_mode = "local_async"
-            with _SEARCH_RUN_LOCK:
-                _RUNNING_SEARCH_IDS.add(search_id)
+            _mark_search_started(search_id)
             background_tasks.add_task(
                 _execute_local_search_job,
                 search_id,
@@ -674,8 +693,7 @@ def create_search(
             }
         # Synchronous fallback for direct API calls & automated tests
         pipeline_mode = "local_live_scan"
-        with _SEARCH_RUN_LOCK:
-            _RUNNING_SEARCH_IDS.add(search_id)
+        _mark_search_started(search_id)
         enrich_summary = _execute_local_search_job(search_id, furniture_type, norm_city, run_id)
     backup_db_to_cloud()
 
@@ -720,8 +738,8 @@ def get_search_status(
             ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="בקשת החיפוש לא נמצאה")
+    is_running = _is_search_running(search_id)
     with _SEARCH_RUN_LOCK:
-        is_running = search_id in _RUNNING_SEARCH_IDS
         prog = dict(_SEARCH_PROGRESS.get(search_id) or {})
     return {
         "ok": True,
@@ -795,10 +813,54 @@ def trigger_daily_scan(
 
     # Idempotency guard: prevent duplicate concurrent 20:00 / manual daily scans for the same search_id
     with _SEARCH_RUN_LOCK:
-        if search_id in _RUNNING_SEARCH_IDS:
+        if _RUNNING_SEARCH_COUNTS.get(search_id, 0) > 0:
             return {"ok": True, "already_running": True, "daily_run": {"items_approved": 0, "items_in": 0}}
-        _RUNNING_SEARCH_IDS.add(search_id)
+        _RUNNING_SEARCH_COUNTS[search_id] = 1
     try:
+        settings = get_settings()
+        make_dispatched = False
+        # Also dispatch Make webhook on manual re-check so Agora listings are refreshed alongside Lemesira!
+        if settings["MAKE_WEBHOOK_URL"]:
+            t_mk = time.perf_counter()
+            mk_payload = {
+                "search_id": search_id,
+                "furniture_type": req["furniture_type"],
+                "city": req["city"],
+                "max_cost_ils": int(req.get("max_cost_ils") or 500),
+                "user_email": (req.get("user_email") or "").strip(),
+                "inspiration_image_url": _public_media_url(req.get("inspiration_image_path") or "", settings["PUBLIC_BASE_URL"]),
+                "callback_url": f"{settings['PUBLIC_BASE_URL']}/api/webhook/raw-matches",
+                "trigger_source": "manual_recheck",
+            }
+            try:
+                mk_r = requests.post(
+                    settings["MAKE_WEBHOOK_URL"],
+                    json=mk_payload,
+                    headers={"X-Webhook-Secret": settings["WEBHOOK_SHARED_SECRET"]},
+                    timeout=12,
+                )
+                make_dispatched = mk_r.status_code < 400
+                log_audit(
+                    run_id=f"P1-{uuid.uuid4().hex[:8]}",
+                    search_id=search_id,
+                    process_name="Process1_MakeTrigger",
+                    trigger_source="manual_recheck",
+                    status="DISPATCHED" if make_dispatched else "FAILED",
+                    provider_used="make_webhook",
+                    duration_ms=int((time.perf_counter() - t_mk) * 1000),
+                    details=f"http_status={mk_r.status_code}",
+                )
+            except Exception as mk_exc:
+                log_audit(
+                    run_id=f"P1-{uuid.uuid4().hex[:8]}",
+                    search_id=search_id,
+                    process_name="Process1_MakeTrigger",
+                    trigger_source="manual_recheck",
+                    status="FAILED",
+                    provider_used="make_webhook",
+                    duration_ms=int((time.perf_counter() - t_mk) * 1000),
+                    details=str(mk_exc)[:200],
+                )
         live_matches = run_local_live_scan(req["furniture_type"], req["city"])
         result = run_process2_enrich(
             RawMatchesWebhookPayload(
@@ -809,10 +871,9 @@ def trigger_daily_scan(
             max_items=25,
             time_budget_s=55.0,
         )
-        return {"ok": True, "daily_run": result}
+        return {"ok": True, "daily_run": result, "make_dispatched": make_dispatched}
     finally:
-        with _SEARCH_RUN_LOCK:
-            _RUNNING_SEARCH_IDS.discard(search_id)
+        _mark_search_finished(search_id)
 
 
 @app.post("/api/webhook/raw-matches")
@@ -901,8 +962,8 @@ def webhook_raw_matches(
             )
             pre_quarantined += 1
 
+    _mark_search_started(search_id)
     with _SEARCH_RUN_LOCK:
-        _RUNNING_SEARCH_IDS.add(search_id)
         _MAKE_CALLBACK_SEEN_IDS.add(search_id)
     try:
         res = run_process2_enrich(
@@ -918,8 +979,7 @@ def webhook_raw_matches(
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     finally:
-        with _SEARCH_RUN_LOCK:
-            _RUNNING_SEARCH_IDS.discard(search_id)
+        _mark_search_finished(search_id)
 
 
 def _query_catalog(

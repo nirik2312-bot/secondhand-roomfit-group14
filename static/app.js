@@ -816,11 +816,27 @@ window.runDailyNow = async function (searchId) {
     const res = await apiFetch(`/api/searches/${searchId}/run-daily`, { method: "POST" });
     const data = await safeJson(res);
     if (data.ok) {
-      showToast(
-        data.daily_run.items_approved > 0
-          ? `נמצאו ${data.daily_run.items_approved} פריטים חדשים!`
-          : "נבדק – לא עלו כרגע מודעות חדשות."
-      );
+      const approved = Number(data.daily_run?.items_approved || 0);
+      if (data.make_dispatched) {
+        showToast(
+          approved > 0
+            ? `נמצאו ${approved} פריטים חדשים בלמסירה! סריקת אגורה ממשיכה ברקע ותתעדכן אוטומטית.`
+            : "למסירה נבדקה – סריקת אגורה (Make) רצה כרגע ברקע ותעדכן את הגלריה אוטומטית."
+        );
+        // Refresh automatically after Make's Agora callback lands (~16s and ~32s)
+        setTimeout(() => {
+          loadSearches().then(() => loadCatalog()).catch(() => {});
+        }, 16000);
+        setTimeout(() => {
+          loadSearches().then(() => loadCatalog()).catch(() => {});
+        }, 32000);
+      } else {
+        showToast(
+          approved > 0
+            ? `נמצאו ${approved} פריטים חדשים!`
+            : "נבדק – לא עלו כרגע מודעות חדשות."
+        );
+      }
     } else {
       showToast(data.message || "החיפוש סגור.", "error");
     }
@@ -1559,9 +1575,11 @@ function startLocalAsyncPolling(searchId) {
       }
 
       const liveText =
-        totalNow > 0
-          ? `סורק את כל המודעות הרלוונטיות · נבדקו ${procNow} מתוך ${totalNow} מודעות · נמצאו בינתיים ${countNow} פריטים מתאימים (מתעדכן בזמן אמת)`
-          : "אוסף את כל המודעות הרלוונטיות מכל העמודים באגורה ולמסירה...";
+        totalNow > 0 && procNow >= totalNow
+          ? `הושלמה סריקת למסירה (נמצאו ${countNow} פריטים) · משלים כרגע סריקת אגורה (Make)...`
+          : totalNow > 0
+            ? `סורק את כל המודעות הרלוונטיות · נבדקו ${procNow} מתוך ${totalNow} מודעות · נמצאו בינתיים ${countNow} פריטים מתאימים (מתעדכן בזמן אמת)`
+            : "אוסף את כל המודעות הרלוונטיות מכל העמודים באגורה ולמסירה...";
       updateLiveScanBanner(true, liveText);
       if (msg) msg.textContent = liveText;
 
