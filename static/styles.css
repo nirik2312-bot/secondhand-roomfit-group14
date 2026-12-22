@@ -13,11 +13,14 @@
 
   /* Earth & Timber Ink */
   --walnut: #231e1a;
+  --ink: #231e1a;
   --walnut-hover: #38302a;
   --umber: #6a5f54;
   --sand-ink: #8d8175;
   --hairline: rgba(35, 30, 26, 0.09);
   --hairline-strong: rgba(35, 30, 26, 0.16);
+  --border-soft: rgba(35, 30, 26, 0.09);
+  --border: rgba(35, 30, 26, 0.16);
 
   /* Artisanal Accents */
   --terracotta: #a15236;
@@ -1533,29 +1536,34 @@ h1, h2, h3, .brand-wordmark {
 
 .data-table {
   width: 100%;
+  min-width: 760px;
   border-collapse: collapse;
   font-size: 0.82rem;
 }
 
 .data-table th,
 .data-table td {
-  padding: 8px 5px;
+  padding: 9px 10px;
   text-align: right;
   border-bottom: 1px solid var(--hairline);
   vertical-align: top;
-  font-size: 0.76rem;
-  max-width: 150px;
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  font-size: 0.78rem;
+  overflow-wrap: break-word;
+}
+
+.data-table td:nth-child(1),
+.data-table td:nth-child(2),
+.data-table td:nth-child(3) {
+  white-space: nowrap;
 }
 
 .data-table td:last-child {
-  min-width: 110px;
-  max-width: 210px;
+  min-width: 140px;
+  max-width: 280px;
   overflow-wrap: anywhere;
   word-break: break-word;
   text-align: right;
-  font-size: 0.72rem;
+  font-size: 0.74rem;
 }
 
 .data-table thead th {
